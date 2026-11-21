@@ -188,7 +188,8 @@ that asks to leave is still on the list, and still asked, until the current epoc
 The move without the watching is about 9.6 million gas: about 0.00006 test ETH at this price,
 ten times that if the price is ten times higher. Each node pays about 520,000 gas of it (about
 0.0000031 test ETH); on 2026-11-19 each node held enough. `fund --yes` also **hands out** test
-ETH: it tops each node up to 0.00012 and the payer up to 0.00003, so up to 0.00063 from the
+ETH: it tops each node up to 0.0003 (0.00012 until 2026-11-21: too little, a fee jump emptied
+three nodes in under an hour) and the payer up to 0.00003, so up to 0.00153 from the
 deployer if the keys were empty. Set `STORAGE_FUND_NODE_WEI=0 STORAGE_FUND_PAYER_WEI=0` to hand
 out none and top up tONYX only. Budget as in ADR-0067: 0.0003 test ETH, more if `fund` tops up
 ETH.
@@ -227,6 +228,9 @@ to run if its target were below the bond, and fails if a node is still short aft
 
 - `scripts/storage-sepolia.sh status`: every node active, its bond unchanged, no misses; the
   epoch section lists this epoch's checks.
+- `scripts/storage-sepolia.sh gas`: every node line ends in `ok`. Read it before a deal and once a
+  day while one runs: a node that cannot pay gas cannot answer, and is slashed (THREATS
+  STOR-GAS-1). A `LOW` line: top the node up (`fund --yes`, or the faucet script) the same hour.
 - `onyx-storage epoch --rpc $RPC --contract <v4> --from-block <deploy block> --epoch <E>` for each
   of the three epochs, once it has ended: 6 checks (2 a deal, 3 copies), all passed, nothing
   slashed.

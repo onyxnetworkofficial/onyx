@@ -179,5 +179,7 @@ it. The node deletes no shard file today. Never prune shard files by hand.
 `/etc/onyx/storage/<name>.env`, the operator key as a systemd credential, its own dynamic user
 (`User=onyx-storage-<name>`, so no node reads another's key or shards), state under
 `/var/lib/onyx-storage/<name>`, 512 MiB of memory at most. Caddy serves node `nI` at
-`https://<domain>/storage/nI/` (read routes only) and proxies it to `127.0.0.1:820I`. Node `n1` is
-the keeper. Logs: `journalctl -u onyx-storage@n1`.
+`https://<domain>/storage/nI/` (read routes only) and proxies it to `127.0.0.1:820I`. Every node
+is a keeper (it reports other nodes' misses; with one keeper, misses went unreported when that node
+had no gas: docs/STORAGE-NETWORK.md "Third live run"). A node pays gas for every answer: keep its
+key funded, and read `scripts/storage-sepolia.sh gas`. Logs: `journalctl -u onyx-storage@n1`.

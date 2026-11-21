@@ -20,6 +20,9 @@
 #                                                   catalog header, the leaf proof and the report
 #                                                   come from the public node's manifest answer
 #   scripts/storage-sepolia.sh status               every node, this epoch's challenges, the books
+#   scripts/storage-sepolia.sh gas                  each node's and the payer's test ETH; exit 1 when a
+#                                                   node holds less than STORAGE_GAS_FLOOR_WEI (a node
+#                                                   that cannot pay for its answers is slashed)
 #   scripts/storage-sepolia.sh close                close every recorded deal that has ended (the
 #                                                   unpaid deposit goes back to the payer) and
 #                                                   withdraw each node's earnings
@@ -48,8 +51,9 @@
 # STORAGE_EPOCH_BLOCKS (7200: 24 minutes at Base Sepolia's 0.2 s blocks, THREATS STORAGE-S15-5),
 # STORAGE_DEAL_EPOCHS (42: about 17 hours at 7,200-block epochs),
 # STORAGE_CAPACITY_GIB (6 per node: five nodes fit the host's disk), STORAGE_FUND_NODE_WEI and
-# STORAGE_FUND_PAYER_WEI (the test ETH `fund` tops each node and the payer up to: 120000000000000
+# STORAGE_FUND_PAYER_WEI (the test ETH `fund` tops each node and the payer up to: 300000000000000
 # and 30000000000000; 0 sends no ETH, for a run on what the keys already hold),
+# STORAGE_GAS_FLOOR_WEI (60000000000000: below it `gas` calls a node LOW),
 # STORAGE_OLD_RULES_MAX (3: the newest rules the three old-contract steps may act on).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -62,13 +66,14 @@ nodes=${STORAGE_NODES:-5}
 epoch_blocks=${STORAGE_EPOCH_BLOCKS:-7200}
 deal_epochs=${STORAGE_DEAL_EPOCHS:-42}
 capacity=${STORAGE_CAPACITY_GIB:-6}
-fund_node_wei=${STORAGE_FUND_NODE_WEI:-120000000000000}
+fund_node_wei=${STORAGE_FUND_NODE_WEI:-300000000000000}
+gas_floor_wei=${STORAGE_GAS_FLOOR_WEI:-60000000000000}
 fund_payer_wei=${STORAGE_FUND_PAYER_WEI:-30000000000000}
 # What `fund` tops each node's tONYX up to: the bond (10 tONYX at 6 GiB) and room for one more.
 fund_node_tonyx=20000000000000000000
 old_rules_max=${STORAGE_OLD_RULES_MAX:-3}
 case "$old_rules_max$epoch_blocks" in '' | *[!0-9]*) echo "STORAGE_OLD_RULES_MAX and STORAGE_EPOCH_BLOCKS must be whole numbers" >&2; exit 2 ;; esac
-case "$fund_node_wei$fund_payer_wei" in *[!0-9]*) echo "STORAGE_FUND_*_WEI must be whole numbers" >&2; exit 2 ;; esac
+case "$fund_node_wei$fund_payer_wei$gas_floor_wei" in *[!0-9]*) echo "STORAGE_FUND_*_WEI and STORAGE_GAS_FLOOR_WEI must be whole numbers" >&2; exit 2 ;; esac
 keys=$REPO/.onyx-testnet/keys
 state=$REPO/.onyx-testnet/storage-sepolia.json
 book=0x04bb31d80c8ce9df02c8a03486b5812ec6e5ccc5
@@ -382,8 +387,11 @@ fund)
   bond=$(bond_needed)
   at_least "$fund_node_tonyx" "$bond" || { echo "fund tops each node up to $fund_node_tonyx tONYX units, below the bond $bond for $capacity GiB: nothing sent" >&2; exit 1; }
   key=$(deployer_key)
-  # Topped up to (never added on top of): nodes 0.00012 test ETH (about a week of answers at
-  # 0.006 gwei) and 20 tONYX (the bond); the deal payer gas for a few deals and 100 tONYX.
+  # Topped up to (never added on top of): nodes 0.0003 test ETH and 20 tONYX (the bond); the deal
+  # payer gas for a few deals and 100 tONYX. An answer costs about 0.000001 test ETH at 0.006 gwei,
+  # but the test chain's fee jumps: on 2026-11-19 a jump emptied three nodes that held 0.00012 in
+  # under an hour, and they were slashed (docs/STORAGE-NETWORK.md "Third live run"). `gas` shows
+  # what each node holds.
   BASE_SEPOLIA_PRIVATE_KEY=$key ONYX_FUND_TO=$to ONYX_FUND_WEI=$fund_node_wei ONYX_FUND_TONYX=$fund_node_tonyx \
     ONYX_STORAGE_TOKEN=$tonyx forge_script script/FundStorage.s.sol:FundStorage --broadcast --slow
   BASE_SEPOLIA_PRIVATE_KEY=$key ONYX_FUND_TO=$(addr payer) ONYX_FUND_WEI=$fund_payer_wei ONYX_FUND_TONYX=100000000000000000000 \
@@ -435,8 +443,9 @@ install)
     i=$((i + 1))
     id=$(get "node_$n")
     [ -n "$id" ] || { echo "$n is not registered" >&2; exit 1; }
-    keeper=off
-    [ "$n" = n1 ] && keeper=on
+    # Every node reports other nodes' misses. With one keeper, the misses went unreported when
+    # that one node could not pay for gas: no slash, no repair (third live run, 2026-11-19).
+    keeper=on
     # One pass a minute, not every 15 s: the five nodes share this host's address on the public
     # endpoint, which answers HTTP 429 past its rate limit (THREATS STORAGE-S15-4). An epoch is
     # 24 minutes (7,200 blocks of 0.2 s), so answers still go out in the epoch's first minutes.
@@ -548,6 +557,23 @@ status)
   run "$bin/onyx-storage" epoch $(common)
   echo "== books"
   run "$bin/onyx-storage" books $(common)
+  ;;
+gas)
+  low=0
+  for n in $(names) payer; do
+    a=$(addr "$n")
+    w=$(cast_ balance "$a" | awk '{print $1}')
+    whole "the test ETH of $n" "$w"
+    if [ "$n" = payer ]; then
+      echo "$n $a wei=$w"
+    elif at_least "$w" "$gas_floor_wei"; then
+      echo "$n $a wei=$w ok"
+    else
+      echo "$n $a wei=$w LOW (floor $gas_floor_wei)"
+      low=1
+    fi
+  done
+  [ "$low" = 0 ] || { echo "gas: a node is low on test ETH: run fund --yes (it tops each node up to $fund_node_wei wei)" >&2; exit 1; }
   ;;
 close)
   need_contract
@@ -744,7 +770,7 @@ PY
   echo "archive-old: done. Next: plan, then deploy --yes"
   ;;
 *)
-  sed -n '2,53p' "$0" >&2
+  sed -n '2,57p' "$0" >&2
   exit 2
   ;;
 esac

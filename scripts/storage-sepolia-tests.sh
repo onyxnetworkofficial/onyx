@@ -97,7 +97,7 @@ call)
   *) echo true ;;
   esac ;;
 codesize) echo 23098 ;;
-balance) echo 0.0001 ;;
+balance) case " $* " in *" --ether "*) echo 0.0001 ;; *) if [ -f "$FAKE_CHAIN/wei_$2" ]; then cat "$FAKE_CHAIN/wei_$2"; else echo 100000000000000; fi ;; esac ;;
 *) echo "fake cast: unexpected $1" >&2; exit 3 ;;
 esac
 EOF
@@ -469,6 +469,20 @@ has old_v3/contract 0x01 && has contract 0x0000000000000000000000000000000000000
 printf '{}\n' >"$state"
 run "exit-old with nothing recorded says so" 1 "no contract is recorded: nothing to move" exit-old --yes
 nothing_sent "exit-old with an empty state file"
+
+# gas: every node's test ETH is read; a node below the floor is named and the exit is 1 (a node
+# that cannot pay for its answers is slashed: third live run, 2026-11-19). Nothing is sent.
+fresh
+run "gas with every node above the floor passes" 0 "n3 0x0000000000000000000000000000000000000003 wei=100000000000000 ok" gas
+nothing_sent "gas"
+echo 59999999999999 >"$t/chain/wei_0x0000000000000000000000000000000000000002"
+run "gas names a node below the floor" 1 "n2 0x0000000000000000000000000000000000000002 wei=59999999999999 LOW (floor 60000000000000)" gas
+nothing_sent "gas with a low node"
+echo "Error: timed out" >"$t/chain/wei_0x0000000000000000000000000000000000000002"
+run "gas stops on a balance that is not a number" 1 "the test ETH of n2 is not a whole number" gas
+echo 2 >"$t/chain/wei_0x0000000000000000000000000000000000000002"
+STORAGE_GAS_FLOOR_WEI=1 run "gas reads its floor from STORAGE_GAS_FLOOR_WEI" 0 "n1 0x0000000000000000000000000000000000000001 wei=100000000000000 ok" gas
+rm -f "$t/chain"/wei_*
 
 if [ "$fails" != 0 ]; then
   echo "STORAGE-SEPOLIA TESTS FAILED ($fails)" >&2
