@@ -1258,7 +1258,11 @@ async fn a_quiet_node_removes_an_entry_after_twelve_days_with_no_post() {
     settle().await;
     assert_eq!(read_pointers(&path, 1_000).expect("read").len(), 1);
     // Forty days on, still no pointer and no restart. Reads and refused posts remove nothing,
-    // and the list already hides the entry.
+    // and the list already hides the entry. The hourly task is stopped for this step: with the
+    // test clock paused, tokio moves time forward by itself when the test waits, so the task
+    // could run in the middle of the refused post and remove the entry too early.
+    task.abort();
+    let _ = task.await;
     r.now.store(T0 + 40 * DAY, Ordering::SeqCst);
     let (s, _) = post(&r, "198.51.100.1", "not an origin", &hash(1)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -1274,6 +1278,7 @@ async fn a_quiet_node_removes_an_entry_after_twelve_days_with_no_post() {
         "{shown}"
     );
     // The next hour's run removes it from the journal.
+    let task = tokio::spawn(run_prune(r.store.clone(), PRUNE_EVERY));
     tokio::time::advance(PRUNE_EVERY).await;
     let gone = async {
         while r.store.recorded() != 0 {
