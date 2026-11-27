@@ -26,6 +26,10 @@
 //! code hash and that `reviewer()` is `signedBookReviewer`, which may never be
 //! the settlement's coordinator. `scripts/deploy-signed-book.sh --manifest`
 //! writes them after its own build check.
+//! `disputes` with `disputesCodeHash`, and `roundLibrary` with
+//! `roundLibraryCodeHash` (THREATS L2C-2), are optional pairs: the dispute
+//! game and the linked round library are then pinned by code like the
+//! settlement, and the start refuses another build of either.
 
 use crate::config::Env;
 use onyx_core::Hash32;
@@ -61,6 +65,16 @@ pub struct Deployment {
     /// `OnyxSignedBook` (ROADMAP C10): address, runtime code hash and
     /// reviewer, when deployed.
     pub signed_book: Option<([u8; 20], Hash32, [u8; 20])>,
+    /// `OnyxDisputes` and the keccak-256 of its runtime code (`disputes`,
+    /// `disputesCodeHash`, together; THREATS L2C-2): the dispute game may
+    /// credit and slash over the settlement's escrow, so its code is pinned
+    /// like the settlement's. The start checks the hash and that the
+    /// settlement's `disputes()` is this address.
+    pub disputes: Option<([u8; 20], Hash32)>,
+    /// The linked `OnyxRound` library and the keccak-256 of its runtime code
+    /// (`roundLibrary`, `roundLibraryCodeHash`, together; L2C-2). The start
+    /// checks the hash and that the settlement's code calls this address.
+    pub round_library: Option<([u8; 20], Hash32)>,
     /// The raw manifest (for `PayToPin::from_manifest`).
     pub raw: Value,
 }
@@ -134,6 +148,16 @@ impl Deployment {
                         .into(),
                 ),
             };
+        let pair = |addr: &'static str, hash: &'static str| -> Result<_, String> {
+            match (hex_fixed::<20>(v, addr)?, hex_fixed::<32>(v, hash)?) {
+                (None, None) => Ok(None),
+                (Some(a), Some(h)) if a != [0u8; 20] => Ok(Some((a, Hash32(h)))),
+                (Some(_), Some(_)) => Err(format!("manifest {addr} must not be zero")),
+                _ => Err(format!("manifest {addr} and {hash} come together")),
+            }
+        };
+        let disputes = pair("disputes", "disputesCodeHash")?;
+        let round_library = pair("roundLibrary", "roundLibraryCodeHash")?;
         let deploy_block = match v.get("deployBlock") {
             None | Some(Value::Null) => None,
             Some(b) => Some(
@@ -152,6 +176,8 @@ impl Deployment {
             registry_code_hash,
             deploy_block,
             signed_book,
+            disputes,
+            round_library,
             raw: v.clone(),
         })
     }
@@ -239,6 +265,33 @@ mod tests {
         let d = Deployment::from_json(&v, Env::Testnet, false).expect("both");
         assert_eq!(d.registry, Some([0x55; 20]));
         assert_eq!(d.registry_code_hash, Some(Hash32([0x66; 32])));
+    }
+
+    /// THREATS L2C-2: the dispute game and the round library are each
+    /// pinned by an address and a code hash together, never by one alone.
+    #[test]
+    fn l2c_2_the_linked_code_pins_come_in_pairs() {
+        for (addr, hash) in [
+            ("disputes", "disputesCodeHash"),
+            ("roundLibrary", "roundLibraryCodeHash"),
+        ] {
+            let mut v = m(BASE_SEPOLIA_CHAIN_ID);
+            let d = Deployment::from_json(&v, Env::Testnet, false).expect("parse");
+            assert_eq!((d.disputes, d.round_library), (None, None));
+            v[addr] = json!(format!("0x{}", "aa".repeat(20)));
+            let e = Deployment::from_json(&v, Env::Testnet, false).expect_err("half");
+            assert!(e.contains("come together"), "{e}");
+            v[hash] = json!(format!("0x{}", "bb".repeat(32)));
+            let d = Deployment::from_json(&v, Env::Testnet, false).expect("pair");
+            let got = if addr == "disputes" {
+                d.disputes
+            } else {
+                d.round_library
+            };
+            assert_eq!(got, Some(([0xaa; 20], Hash32([0xbb; 32]))));
+            v[addr] = json!(format!("0x{}", "00".repeat(20)));
+            assert!(Deployment::from_json(&v, Env::Testnet, false).is_err());
+        }
     }
 
     #[test]

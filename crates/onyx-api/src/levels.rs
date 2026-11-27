@@ -229,6 +229,53 @@ pub async fn floor_to_registry(
     Ok(unattested)
 }
 
+/// Seconds between two [`refloor`] passes of a running node.
+pub const LEVEL_REREAD_SECS: u64 = 600;
+
+/// Read every shard's level in the running node's `catalog` again and floor
+/// it (THREATS L16-R5): a floor the registry's owner raises after the node
+/// started weakens `levelOf` on chain, and the node follows at the next pass
+/// instead of at its next restart. A level only ever gets weaker here. The
+/// catalog's lock is not held across a chain read. A read that fails ends
+/// the pass with nothing changed by it; the next pass asks again. Returns
+/// how many shards were read.
+pub async fn refloor(
+    rpc: &dyn JsonRpc,
+    registry: [u8; 20],
+    catalog: &std::sync::RwLock<Catalog>,
+) -> Result<usize, String> {
+    let shards: Vec<_> = {
+        let c = catalog.read().map_err(|_| "catalog lock".to_string())?;
+        c.shard_keys()
+            .into_iter()
+            .filter_map(|(round, shard)| {
+                c.shard(round, &shard)
+                    .map(|m| (round, shard, m.metric.clone(), m.binding))
+            })
+            .collect()
+    };
+    let mut levels = Vec::with_capacity(shards.len());
+    for (round, shard, metric, binding) in &shards {
+        let level = registry_level(
+            rpc,
+            registry,
+            *round,
+            shard,
+            metric,
+            &binding.recipe_id,
+            &binding.label_set_hash,
+        )
+        .await?
+        .unwrap_or(ProofLevel::TrackRecord);
+        levels.push((*round, *shard, level));
+    }
+    let mut c = catalog.write().map_err(|_| "catalog lock".to_string())?;
+    for (round, shard, level) in &levels {
+        c.floor_shard_level(*round, shard, *level);
+    }
+    Ok(levels.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +443,46 @@ mod tests {
             ]
         );
     }
+    /// A chain node that answers nothing.
+    struct Down;
+
+    impl JsonRpc for Down {
+        fn call<'a>(&'a self, _m: &'a str, _p: Value) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async { Err("HTTP 429".to_string()) })
+        }
+    }
+
+    /// THREATS L16-R5: a running node reads the levels again. A shard the
+    /// chain now holds at a weaker level is served at that level from the
+    /// next pass on; a pass whose chain read fails changes nothing.
+    #[tokio::test]
+    async fn l16_r5_a_running_node_follows_a_level_the_chain_weakened() {
+        let rpc = Registry::new(b"registry runtime", SETTLEMENT);
+        let live = std::sync::RwLock::new(catalog_with(&[1, 2]));
+        let levels = |c: &std::sync::RwLock<Catalog>| -> Vec<ProofLevel> {
+            let c = c.read().expect("lock");
+            c.shard_keys()
+                .iter()
+                .map(|(r, s)| c.shard(*r, s).expect("shard").proof_level)
+                .collect()
+        };
+        assert_eq!(levels(&live), vec![ProofLevel::Recomputed; 2]);
+        let e = refloor(&Down, [1; 20], &live).await.expect_err("no chain");
+        assert!(e.contains("levelOf"), "{e}");
+        assert_eq!(levels(&live), vec![ProofLevel::Recomputed; 2], "unchanged");
+        assert_eq!(refloor(&rpc, [1; 20], &live).await, Ok(2));
+        assert_eq!(
+            levels(&live),
+            vec![ProofLevel::BondedClaim, ProofLevel::TrackRecord]
+        );
+        // Again: the same answer changes nothing and never lifts a level.
+        assert_eq!(refloor(&rpc, [1; 20], &live).await, Ok(2));
+        assert_eq!(
+            levels(&live),
+            vec![ProofLevel::BondedClaim, ProofLevel::TrackRecord]
+        );
+    }
+
     /// L16 (THREATS L2R2-F2): a registry with the pinned code that is bound
     /// to another settlement contract (another deployment's registry, or one
     /// an operator pointed at the wrong ledger) is refused before any level

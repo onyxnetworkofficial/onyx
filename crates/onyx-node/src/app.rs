@@ -597,6 +597,16 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         })
         .await?,
     );
+    // THREATS L2C-2: the dispute game and the linked round library, when the
+    // manifest pins them, must be the deployed builds too.
+    if d.disputes.is_some() || d.round_library.is_some() {
+        startup_step("linked code", STARTUP_TRIES, STARTUP_FIRST_WAIT, || async {
+            onyx_api::roots::check_linked_code(&rpc(&c), &d.settlement, d.disputes, d.round_library)
+                .await
+                .map_err(|e| format!("settlement {}: {e}", hx(&d.settlement)))
+        })
+        .await?;
+    }
     // AUD-2R-F3: with a pinned registry (its code and its ledger, which must
     // be the manifest's settlement, L16), every shard is floored at the level
     // the chain attested for it (which the registry refused below the label
@@ -1262,6 +1272,21 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         .map_err(|e| format!("wants: {e}"))?;
     let wants = onyx_api::wants::routes(Arc::new(wants));
     let state = Arc::new(state);
+    // THREATS L16-R5: with a pinned registry, read every shard's level again
+    // while the node runs, so a floor raised on chain takes effect without a
+    // restart. A failed pass is one log line; the next one asks again.
+    if let Some(registry) = d.registry {
+        let (st, chain) = (state.clone(), rpc(&c));
+        tokio::spawn(async move {
+            let every = Duration::from_secs(onyx_api::levels::LEVEL_REREAD_SECS);
+            loop {
+                tokio::time::sleep(every).await;
+                if let Err(e) = onyx_api::levels::refloor(&chain, registry, &st.catalog).await {
+                    eprintln!("onyx-node: levels: the re-read did not finish: {e}");
+                }
+            }
+        });
+    }
     // Listed shards are judged now; indexed ones after each poll.
     for r in onyx_api::gate::refresh(&state).await {
         eprintln!(

@@ -63,6 +63,8 @@ mod tests {
             registry_code_hash: registry.map(|_| Hash32([3; 32])),
             deploy_block: None,
             signed_book: None,
+            disputes: None,
+            round_library: None,
             raw: json!({}),
         }
     }

@@ -2158,6 +2158,7 @@ fn node_manifest(
     settlement_code: &Hash32,
     deploy_block: u64,
     registry: Option<([u8; 20], Hash32)>,
+    disputes: Option<([u8; 20], Hash32)>,
 ) -> Value {
     let mut m = json!({
         "chainId": chain_id,
@@ -2168,6 +2169,11 @@ fn node_manifest(
     if let Some((reg, code)) = registry {
         m["registry"] = json!(ax(&reg));
         m["registryCodeHash"] = json!(hx(&code));
+    }
+    // THREATS L2C-2: the dispute game, pinned by code like the settlement.
+    if let Some((dsp, code)) = disputes {
+        m["disputes"] = json!(ax(&dsp));
+        m["disputesCodeHash"] = json!(hx(&code));
     }
     m
 }
@@ -2250,11 +2256,19 @@ fn export_node(
     deploy_block: u64,
     settlement_code: &Hash32,
     registry: Option<([u8; 20], Hash32)>,
+    disputes: Option<([u8; 20], Hash32)>,
     paid: Option<&Paid>,
 ) -> Res<()> {
     use onyx_node::catalog_file::{CatalogFile, HeldEntry, MarketEntry, Pricing, CATALOG_VERSION};
     std::fs::create_dir_all(dir)?;
-    let mut manifest = node_manifest(chain_id, st, settlement_code, deploy_block, registry);
+    let mut manifest = node_manifest(
+        chain_id,
+        st,
+        settlement_code,
+        deploy_block,
+        registry,
+        disputes,
+    );
     if let Some(p) = paid {
         let m: Value = serde_json::from_str(&std::fs::read_to_string(
             o.deploy_dir(&p.revenue).join("deployment.json"),
@@ -2494,6 +2508,13 @@ async fn serve_and_check(
             }
             None => None,
         };
+        // THREATS L2C-2: the dispute game's runtime code, as deployed by this run.
+        let dsp_code = hex::decode(
+            net.chain
+                .run(&["code".into(), ax(&net.dep.disputes)])?
+                .trim()
+                .trim_start_matches("0x"),
+        )?;
         export_node(
             dir,
             o,
@@ -2505,6 +2526,7 @@ async fn serve_and_check(
             net.dep.settlement_block,
             &pin,
             registry,
+            Some((net.dep.disputes, keccak256(&dsp_code))),
             paid,
         )?;
     }
@@ -5633,15 +5655,17 @@ mod tests {
         let st = [0x11; 20];
         let code = Hash32([0x22; 32]);
         let reg = ([0x33; 20], Hash32([0x44; 32]));
-        let m = node_manifest(84_532, &st, &code, 7, Some(reg));
+        let dsp = ([0x55; 20], Hash32([0x66; 32]));
+        let m = node_manifest(84_532, &st, &code, 7, Some(reg), Some(dsp));
         let d = Deployment::from_json(&m, Env::Testnet, false).expect("manifest");
         assert_eq!(d.registry, Some(reg.0));
         assert_eq!(d.registry_code_hash, Some(reg.1));
+        assert_eq!(d.disputes, Some(dsp), "L2C-2: the dispute game is pinned");
         assert_eq!(
             (d.settlement, d.settlement_code_hash, d.deploy_block),
             (st, code, Some(7))
         );
-        let m = node_manifest(31_337, &st, &code, 7, None);
+        let m = node_manifest(31_337, &st, &code, 7, None, None);
         assert!(m.get("registry").is_none() && m.get("registryCodeHash").is_none());
         let d = Deployment::from_json(&m, Env::Dev, false).expect("manifest");
         assert_eq!((d.registry, d.registry_code_hash), (None, None));

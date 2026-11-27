@@ -359,7 +359,8 @@ leaves 5 GiB to grant.
   `client::PayToPin::from_manifest` over the deployment manifest
   (`{"chainId", "revenue", "usdc", "revenueCodeHash"}`, all required, written by the deploy run
   and published with it), then `pin.check_code(&rpc)` against the client's own node (it checks
-  `eth_chainId` and the runtime code hash and returns a `VerifiedPin`), then
+  `eth_chainId` and the runtime code hash, and, when the manifest names a `reporter`, that
+  `reporter()` on chain is that address (THREATS REV-12), and returns a `VerifiedPin`), then
   `verified.select(&required)` instead of taking the first offered requirement; any other
   `payTo` is refused. Only a checked pin can select (REV-L3-F9).
 - Receipts: each settled payment adds one to `ApiState.receipts` (`/v1/health`

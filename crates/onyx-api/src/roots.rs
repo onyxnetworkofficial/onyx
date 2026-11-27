@@ -480,6 +480,69 @@ async fn check_chain<T: JsonRpc>(rpc: &T, chain_id: u64) -> Result<(), RootError
     Ok(())
 }
 
+/// The runtime code at `addr` at the finalized block (empty: no contract).
+async fn code_at<T: JsonRpc + ?Sized>(rpc: &T, addr: &[u8; 20]) -> Result<Vec<u8>, RootError> {
+    hex_bytes(
+        &rpc.call(
+            "eth_getCode",
+            json!([format!("0x{}", hex::encode(addr)), "finalized"]),
+        )
+        .await
+        .map_err(RootError::Unavailable)?,
+    )
+}
+
+/// Pin the two pieces of code the settlement's own code hash does not bind
+/// (THREATS L2C-2). `disputes`: the dispute game, which may credit and slash
+/// over the settlement's escrow; its address must be the settlement's
+/// `disputes()` and its runtime code must hash to the given value. `round`:
+/// the linked `OnyxRound` library; its code must hash to the given value and
+/// the settlement's code must hold its address (the linker writes it in).
+pub async fn check_linked_code<T: JsonRpc + ?Sized>(
+    rpc: &T,
+    settlement: &[u8; 20],
+    disputes: Option<([u8; 20], Hash32)>,
+    round: Option<([u8; 20], Hash32)>,
+) -> Result<(), RootError> {
+    if let Some((addr, want)) = disputes {
+        let data = format!("0x{}", hex::encode(&keccak256(b"disputes()").0[..4]));
+        let out = hex_bytes(
+            &rpc.call(
+                "eth_call",
+                json!([{"to": format!("0x{}", hex::encode(settlement)), "data": data}, "finalized"]),
+            )
+            .await
+            .map_err(RootError::Unavailable)?,
+        )?;
+        if out.len() != 32 || out[..12].iter().any(|b| *b != 0) || out[12..] != addr {
+            return Err(RootError::WrongSource(
+                "the settlement's disputes() is not the manifest's disputes".into(),
+            ));
+        }
+        let code = code_at(rpc, &addr).await?;
+        if code.is_empty() || keccak256(&code) != want {
+            return Err(RootError::WrongSource(
+                "the dispute contract's code is not the configured build".into(),
+            ));
+        }
+    }
+    if let Some((addr, want)) = round {
+        let code = code_at(rpc, &addr).await?;
+        if code.is_empty() || keccak256(&code) != want {
+            return Err(RootError::WrongSource(
+                "the round library's code is not the configured build".into(),
+            ));
+        }
+        let host = code_at(rpc, settlement).await?;
+        if !host.windows(20).any(|w| w == addr) {
+            return Err(RootError::WrongSource(
+                "the settlement's code does not call the manifest's round library".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<T: JsonRpc> ChainRoots<T> {
     /// Connect to the settlement contract at `contract` through `rpc`. Refuses
     /// unless the node reports `chain_id` and the contract has code, whose
@@ -659,6 +722,61 @@ mod tests {
             call_answer: answer,
             seen: Mutex::new(Vec::new()),
         }
+    }
+
+    /// THREATS L2C-2: the dispute game is pinned by the settlement's own
+    /// `disputes()` and by its code; the round library by its code and by its
+    /// address inside the settlement's code. Another address, another build
+    /// or a settlement linked to another library is refused.
+    #[tokio::test]
+    async fn l2c_2_the_dispute_game_and_the_round_library_are_pinned_by_code() {
+        let settlement = [0x51; 20];
+        let other = [0xd1; 20];
+        // The fake node holds one code for every address: it carries `other`,
+        // as a settlement linked to a library at that address does.
+        let mut code = vec![0x60, 0x80, 0x73];
+        code.extend_from_slice(&other);
+        let hash = keccak256(&code);
+        let word = |a: [u8; 20]| format!("0x{}{}", "00".repeat(12), hex::encode(a));
+        let good = node(84_532, &code, word(other));
+        check_linked_code(&good, &settlement, Some((other, hash)), Some((other, hash)))
+            .await
+            .expect("both pins hold");
+        check_linked_code(&good, &settlement, None, None)
+            .await
+            .expect("nothing pinned, nothing asked");
+        assert!(good.seen.lock().expect("lock").len() >= 4);
+        // The settlement names another dispute contract.
+        let e = check_linked_code(
+            &node(84_532, &code, word([0xee; 20])),
+            &settlement,
+            Some((other, hash)),
+            None,
+        )
+        .await
+        .expect_err("another disputes()");
+        assert!(e.to_string().contains("disputes()"), "{e}");
+        // Another build of either.
+        for (d, r) in [
+            (Some((other, Hash32([1; 32]))), None),
+            (None, Some((other, Hash32([1; 32])))),
+        ] {
+            let e = check_linked_code(&good, &settlement, d, r)
+                .await
+                .expect_err("another build");
+            assert!(e.to_string().contains("not the configured build"), "{e}");
+        }
+        // A settlement whose code does not hold the library's address.
+        let plain = [0x60u8, 0x80];
+        let e = check_linked_code(
+            &node(84_532, &plain, word(other)),
+            &settlement,
+            None,
+            Some((other, keccak256(&plain))),
+        )
+        .await
+        .expect_err("not linked to it");
+        assert!(e.to_string().contains("does not call"), "{e}");
     }
 
     #[test]

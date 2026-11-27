@@ -2293,7 +2293,9 @@ pub fn verify_recheck(
 /// "revenueCodeHash": "0x…"}`, all required: `revenueCodeHash` is keccak-256
 /// of the runtime code. The code hash binds the contract's immutables (token,
 /// ledger, owner, treasury); only the reporter, set by the owner, is not
-/// bound by it (REV-12).
+/// bound by it (REV-12). An optional `"reporter": "0x…"` pins that role too:
+/// the check then reads `reporter()` on the client's node and refuses
+/// another address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayToPin {
     /// EIP-155 chain id.
@@ -2306,6 +2308,11 @@ pub struct PayToPin {
     pub pay_to: [u8; 20],
     /// keccak-256 of its runtime code.
     pub code_hash: [u8; 32],
+    /// The reporter the manifest names (`reporter`, optional; THREATS
+    /// REV-12): the one role the code hash does not bind, since the owner
+    /// sets it after deploy. When given, [`PayToPin::check_code`] reads
+    /// `reporter()` on the client's own node and refuses another.
+    pub reporter: Option<[u8; 20]>,
 }
 
 /// A [`PayToPin`] the client's own node confirmed: the only way to choose a
@@ -2332,6 +2339,16 @@ pub enum PinError {
     /// The pinned address does not hold the pinned code.
     #[error("the code at {0} is not the pinned OnyxRevenue")]
     CodeMismatch(String),
+    /// The contract's reporter is not the one the manifest names (REV-12).
+    #[error("the reporter of {contract} is {got}, the manifest names {want}")]
+    ReporterMismatch {
+        /// The pinned `OnyxRevenue`.
+        contract: String,
+        /// What `reporter()` answered.
+        got: String,
+        /// The manifest's `reporter`.
+        want: String,
+    },
     /// The client's node is on another chain than the pin.
     #[error("the node is on chain {got}, the pin is for chain {want}")]
     WrongChain {
@@ -2387,12 +2404,26 @@ impl PayToPin {
         if pay_to == [0u8; 20] || asset == [0u8; 20] {
             return Err(PinError::Manifest("zero address"));
         }
+        // Optional, but never half read: a `reporter` that is not an address
+        // is refused, not skipped.
+        let reporter = match v.get("reporter") {
+            None | Some(Value::Null) => None,
+            Some(r) => Some(
+                r.as_str()
+                    .and_then(addr20)
+                    .filter(|a| *a != [0u8; 20])
+                    .ok_or(PinError::Manifest(
+                        "reporter must be a non-zero 20-byte hex address",
+                    ))?,
+            ),
+        };
         Ok(PayToPin {
             chain_id,
             network: format!("eip155:{chain_id}"),
             asset,
             pay_to,
             code_hash,
+            reporter,
         })
     }
 
@@ -2426,6 +2457,29 @@ impl PayToPin {
             .map_err(|e| PinError::Rpc(format!("eth_getCode: {e}")))?;
         if code.is_empty() || keccak256(&code).0 != self.code_hash {
             return Err(PinError::CodeMismatch(addr));
+        }
+        if let Some(want) = self.reporter {
+            // `reporter()`: one address word.
+            let data = format!("0x{}", hex::encode(&keccak256(b"reporter()").0[..4]));
+            let out = rpc
+                .call(
+                    "eth_call",
+                    serde_json::json!([{"to": addr, "data": data}, "latest"]),
+                )
+                .await
+                .map_err(PinError::Rpc)?;
+            let word = hex::decode(out.as_str().unwrap_or_default().trim_start_matches("0x"))
+                .map_err(|e| PinError::Rpc(format!("reporter(): {e}")))?;
+            if word.len() != 32 || word[..12].iter().any(|b| *b != 0) {
+                return Err(PinError::Rpc("reporter(): not an address word".into()));
+            }
+            if word[12..] != want {
+                return Err(PinError::ReporterMismatch {
+                    contract: addr,
+                    got: format!("0x{}", hex::encode(&word[12..])),
+                    want: format!("0x{}", hex::encode(want)),
+                });
+            }
         }
         Ok(VerifiedPin { pin: self.clone() })
     }
@@ -2518,6 +2572,69 @@ mod pin_tests {
         Code {
             chain: 84_532,
             code: CODE.to_vec(),
+        }
+    }
+
+    /// A node whose contract answers `reporter()` with `reporter`.
+    struct WithReporter {
+        reporter: [u8; 20],
+    }
+
+    impl JsonRpc for WithReporter {
+        fn call<'a>(&'a self, method: &'a str, _p: Value) -> BoxFuture<'a, Result<Value, String>> {
+            let r = match method {
+                "eth_chainId" => Ok(json!("0x14a34")),
+                "eth_getCode" => Ok(json!(format!("0x{}", hex::encode(CODE)))),
+                "eth_call" => Ok(json!(format!(
+                    "0x{}{}",
+                    "00".repeat(12),
+                    hex::encode(self.reporter)
+                ))),
+                _ => Err(method.to_string()),
+            };
+            Box::pin(async move { r })
+        }
+    }
+
+    /// THREATS REV-12 (the on-chain half): a manifest that names the reporter
+    /// pins it too. The client reads `reporter()` on its own node and refuses
+    /// a contract whose owner set another; a manifest without the field is
+    /// checked as before, and a `reporter` that is no address is refused.
+    #[test]
+    fn rev_12_a_named_reporter_is_read_on_chain_and_must_match() {
+        let mut m = manifest(keccak256(CODE).0);
+        let good = [0xAB; 20];
+        m["reporter"] = json!(format!("0x{}", hex::encode(good)));
+        let pin = PayToPin::from_manifest(&m).expect("pin");
+        assert_eq!(pin.reporter, Some(good));
+        rt().block_on(async {
+            pin.check_code(&WithReporter { reporter: good })
+                .await
+                .expect("the named reporter");
+            let e = pin
+                .check_code(&WithReporter {
+                    reporter: [0xCD; 20],
+                })
+                .await
+                .expect_err("another reporter");
+            assert!(matches!(e, PinError::ReporterMismatch { .. }), "{e}");
+            // No `reporter` in the manifest: no call, as before.
+            PayToPin::from_manifest(&manifest(keccak256(CODE).0))
+                .expect("pin")
+                .check_code(&node())
+                .await
+                .expect("unpinned reporter");
+        });
+        for bad in [
+            json!("0x1234"),
+            json!(7),
+            json!(format!("0x{}", "00".repeat(20))),
+        ] {
+            m["reporter"] = bad;
+            assert!(matches!(
+                PayToPin::from_manifest(&m),
+                Err(PinError::Manifest(_))
+            ));
         }
     }
 

@@ -17,6 +17,7 @@ Last checked 2026-10-17 (branch `open-source` from main `67a1296`).
 | `fixtures/bip322/*.json` | BIP-322 test vectors from https://github.com/bitcoin/bips (bip-0322) | CC0-1.0 | not required; source in `fixtures/bip322/README.md` |
 | `fixtures/tlock/go-tlock/*`, `fixtures/tlock/tlock-js/*` | Time-lock test ciphertexts from drand/tlock and drand/tlock-js, verbatim | Apache-2.0 OR MIT (per `fixtures/tlock/PROVENANCE.md`) | source URLs and commits in `fixtures/tlock/PROVENANCE.md` and `vectors.json` |
 | `fixtures/tlock/drand/*.json` | drand quicknet and quicknet-t chain info and published round signatures | none stated (public randomness beacon) | source URLs in `fixtures/tlock/PROVENANCE.md` |
+| `fixtures/beacon/quicknet.json` | Three published drand quicknet round signatures (rounds 1, 1,000 and 25,000,000) and the group key, re-encoded for the EIP-2537 precompiles | none stated (public randomness beacon) | `https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/<round>`, read 2026-11-27; the generator is `crates/onyx-tlock/tests/beacon_vectors.rs` |
 
 No third-party source code is copied or vendored into the tree. Two notes from the search:
 
