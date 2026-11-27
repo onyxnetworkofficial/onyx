@@ -211,7 +211,8 @@ fi
 remote=onyx-api-stage
 ssh "$host" "rm -rf ~/$remote && install -d -m 700 ~/$remote"
 scp -q "$bin" "$stage/node.env" "$stage/onyx-node.service" "$export_dir/deployment.json" \
-  "$export_dir/catalog.json" deploy/caddy/onyx-web.Caddyfile "$host:$remote/"
+  "$export_dir/catalog.json" deploy/caddy/onyx-web.Caddyfile \
+  deploy/systemd/caddy.service.d/onyx-hardening.conf "$host:$remote/"
 [ "$payments" = off ] || scp -q .onyx-testnet/keys/operator.key "$host:$remote/operator.key"
 [ ! -f "$stage/publishers.json" ] || scp -q "$stage/publishers.json" "$host:$remote/publishers.json"
 scp -q scripts/deploy-node-gate.sh "$host:$remote/"
@@ -236,6 +237,20 @@ ssh "$host" "set -euo pipefail
     if ! sudo systemctl restart caddy; then
       echo 'caddy did not restart: putting the previous file back' >&2
       sudo cp -p \"\$bak\" /etc/caddy/Caddyfile
+      sudo systemctl restart caddy
+      exit 1
+    fi
+  fi
+  # 1b. Caddy's sandbox (THREATS HOST-CADDY-1): kept only if Caddy restarts with it and serves.
+  dropin=/etc/systemd/system/caddy.service.d/onyx-hardening.conf
+  if ! sudo cmp -s onyx-hardening.conf \$dropin; then
+    sudo install -d -m 0755 /etc/systemd/system/caddy.service.d
+    sudo install -m 0644 onyx-hardening.conf \$dropin
+    sudo systemctl daemon-reload
+    if ! sudo systemctl restart caddy || ! curl -fsS -m 10 -o /dev/null --resolve $domain:443:127.0.0.1 https://$domain/; then
+      echo 'caddy did not serve with its sandbox: removing the drop-in' >&2
+      sudo rm -f \$dropin
+      sudo systemctl daemon-reload
       sudo systemctl restart caddy
       exit 1
     fi

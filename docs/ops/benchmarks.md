@@ -6,6 +6,32 @@ the commands below before relying on them. Nothing here is a claim about other p
 benchmarks below were rerun on 2026-11-03 (first section, which names the two that were not); the
 older sections keep their numbers.
 
+## The live server through TLS and the proxy (2026-11-27, READINESS A39)
+
+Every other API number here was measured on 127.0.0.1 with no proxy; this one is the hosted server
+itself (2 vCPU, 4 GB) through the internet, TLS and Caddy, from one client address about 131 ms
+away. A short polite run: 10 s at each level, 65 s apart so the per-client limit refills; keep-alive
+connections; gzip asked for. Latency is client-side, in ms, and mostly the network round trip.
+
+| Path | Concurrency | Requests in 10 s | Requests/s | p50 | p95 | p99 | max | Answers |
+|---|---|---|---|---|---|---|---|---|
+| `/` (the site, from Caddy) | 1 | 72 | 7 | 133 | 156 | 444 | 444 | 72 x 200 |
+| `/` | 8 | 412 | 40 | 133 | 705 | 1,558 | 1,950 | 412 x 200 |
+| `/` | 32 | 2,120 | 209 | 133 | 213 | 746 | 806 | 2,120 x 200 |
+| `/v1/health` (the node) | 1 | 73 | 7 | 133 | 146 | 438 | 438 | 73 x 200 |
+| `/v1/health` | 8 | 589 | 59 | 131 | 144 | 435 | 456 | 589 x 200 |
+| `/v1/health` | 32 | 2,235 | 214 | 131 | 178 | 536 | 781 | 1,392 x 200, then 843 x 429 |
+
+- No error and no 5xx. At 32 the one client used up its read budget (1,200 with the same burst,
+  then 20 a second) and got 429 answers, as designed.
+- The server was far from its limit: its load average stayed under 0.5; Caddy used 3.9 s of CPU
+  for the whole run (about 5,500 requests with their TLS handshakes) and at most 29 MiB; the node
+  used 1.3 s of CPU, no restart.
+- The p95 of 705 ms at concurrency 8 on `/` did not repeat at 32 (213 ms): network noise on the
+  client's side, not measured further.
+- Not measured: many client addresses at once (one machine cannot stand in for them), and a
+  long soak through the proxy.
+
 ## Rerun of every benchmark (2026-11-03, ROADMAP L5)
 
 Same machine, rustc 1.98.0, wasmi 2.0.0, wasmtime 49.0.5, release builds of commit `32b7a450`, one

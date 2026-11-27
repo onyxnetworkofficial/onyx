@@ -68,6 +68,9 @@ deal_epochs=${STORAGE_DEAL_EPOCHS:-42}
 capacity=${STORAGE_CAPACITY_GIB:-6}
 fund_node_wei=${STORAGE_FUND_NODE_WEI:-300000000000000}
 gas_floor_wei=${STORAGE_GAS_FLOOR_WEI:-60000000000000}
+# A node's fee cap per gas (ONYX_STORAGE_MAX_FEE_WEI, THREATS STOR-GAS-1): about 20 times the usual
+# base fee of the test chain (near 5,000,000 wei); the jump of 2026-11-19 went to about 180,000,000.
+max_fee_wei=${STORAGE_MAX_FEE_WEI:-100000000}
 fund_payer_wei=${STORAGE_FUND_PAYER_WEI:-30000000000000}
 # What `fund` tops each node's tONYX up to: the bond (10 tONYX at 6 GiB) and room for one more.
 fund_node_tonyx=20000000000000000000
@@ -468,6 +471,8 @@ ONYX_STORAGE_CONTRACT=$(get contract)
 ONYX_STORAGE_NODE_ID=$id
 ONYX_STORAGE_FROM_BLOCK=$(get block)
 ONYX_STORAGE_KEEPER=$keeper
+ONYX_STORAGE_MAX_FEE_WEI=$max_fee_wei
+ONYX_STORAGE_GAS_RESERVE_WEI=$gas_floor_wei
 ONYX_STORAGE_EVERY_SECS=60
 ONYX_STORAGE_CATALOG_NODES=https://$domain
 EOF

@@ -128,7 +128,9 @@ same content hash (`show` prints it): decide one, `drop` the other with `duplica
 **The cap.** The journal takes 10,000 proposals, decided or not; then new ones are refused
 (`503 intake_full`). From 80% the node writes one line to its log with the tag
 `onyx-intake-cap-alert` (at start, and once per further percent), and `list` says WARNING on its
-first line. On the server: `journalctl -u onyx-node | grep onyx-intake-cap-alert`. Deciding a
+first line. On the server: `journalctl -u onyx-node | grep onyx-intake-cap-alert`. The health
+watch alerts at the same mark, and when one day's budget of 500 proposals is nearly spent
+(`node.intake.cap`, `node.intake.day`). Deciding a
 proposal does not free room. At the warning, plan the archive of the journal with the node
 stopped ([submission-review.md](submission-review.md)); no command for it exists yet.
 
@@ -187,8 +189,10 @@ the receipt says so. The next step is by hand, and for most proposals it does no
   open, so `drop` removes nothing: the text stays in the private journal and in its backups
   ([data-retention.md](data-retention.md) "Proposals", THREATS REV-Q-4).
 - Lifting a hold the intake set by itself, and an archive command for a full journal.
-- A notice to the reviewer: the cap warning is a log line; the health watch does not read it
-  yet and no alert channel is wired (launch checklist LC-18).
+- A notice to the reviewer of each new proposal. (The cap is watched since 2026-11-27: the
+  node's `/v1/health` shows how full the journal and the day's budget are, and the health watch
+  alerts above 79 percent of either, `node.intake.cap` and `node.intake.day` in
+  [runbooks/health-watch.md](runbooks/health-watch.md); THREATS INTAKE-OBS-1.)
 - A reviewer account or a record of who decided.
 
 ## Verification

@@ -95,6 +95,8 @@ SCHEMA = {
         "level3_pending_max": INT,
         "level3_refused_new_max": INT,
         "level3_retrying_max": INT,
+        "intake_recorded_max_pct": INT,
+        "intake_day_max_pct": INT,
     },
     "rpc": {"timeout_s": (int, float), "tries": INT, "head_age_max_s": INT, "finalized_lag_max_blocks": INT},
     "balances": {"deployer_wei_min": str, "operator_wei_min": str, "publisher_wei_min": str},
@@ -124,11 +126,12 @@ CHECKS = {
     "node.receipts_dropped", "node.clock_skew", "node.reporter.stuck", "node.reporter.last_error",
     "node.level3", "node.level3.stopped", "node.level3.breaker", "node.level3.pending_for",
     "node.level3.pending", "node.level3.refused_new", "node.level3.retrying",
+    "node.intake", "node.intake.cap", "node.intake.day",
     "rpc.up", "rpc.chain", "rpc.head_age", "rpc.finalized_lag",
     "balances.deployer_eth", "balances.operator_eth", "balances.publisher_eth", "balances.revenue",
     "site.up", "site.public",
     "bulk.catalog_age", "disk.free", "disk.inodes", "storage.up", "storage.tick_age", "storage.tick_failing", "storage.answers",
-    "watch.state",
+    "storage.gas", "watch.state",
 } | {name for name, _ in WRITE_ERRORS}
 
 
@@ -755,6 +758,31 @@ def node_checks(cfg, h, now, facts, mem):
                 return at_most("node.level3.retrying", r, n["level3_retrying_max"],
                                "level-3 refusals that may clear, retried (each holds its fact):")
             out.append(guarded("node.level3.retrying", retrying))
+
+    # The proposal intake (THREATS INTAKE-OBS-1): how full its journal and its budget of the UTC
+    # day are. At the journal's cap, or once the day's budget is spent, the node refuses every
+    # new proposal, and nothing else tells the operator: the watch does, before either is full.
+    it = h.get("intake", "missing")
+    if it == "missing":
+        out.append(skip("node.intake", "no intake on /v1/health (a node before THREATS INTAKE-OBS-1)"))
+    elif it is None:
+        out.append(skip("node.intake", "the proposal intake is off"))
+    elif not isinstance(it, dict):
+        out.append(bad("node.intake", detail="malformed /v1/health: intake is not an object"))
+    else:
+        out.append(ok("node.intake"))
+
+        def share(check, used, total, limit, what):
+            u, t = field(h, ("intake", used), int), field(h, ("intake", total), int)
+            if t == 0:
+                raise Fault(f"malformed /v1/health: intake.{total} is 0")
+            return at_most(check, u * 100 // t, limit, f"{what} ({u} of {t}), percent")
+        out.append(guarded("node.intake.cap", lambda: share(
+            "node.intake.cap", "recorded", "maxRecorded", n["intake_recorded_max_pct"],
+            "proposals in the intake journal; at its cap every new one is refused until entries are archived")))
+        out.append(guarded("node.intake.day", lambda: share(
+            "node.intake.day", "today", "perDay", n["intake_day_max_pct"],
+            "proposals recorded today by all clients; at the day's budget every new one is refused until 00:00 UTC")))
     return out
 
 
@@ -904,7 +932,7 @@ def disk_checks(cfg, paths, out):
         out.append(ok("disk.inodes", r(worst_inodes), d["inodes_free_min_pct"], "; ".join(notes)))
 
 
-STORAGE_NAMES = ["storage.up", "storage.tick_age", "storage.tick_failing", "storage.answers"]
+STORAGE_NAMES = ["storage.up", "storage.tick_age", "storage.tick_failing", "storage.answers", "storage.gas"]
 
 
 def storage_loop(name, body):
@@ -928,7 +956,14 @@ def storage_loop(name, body):
     def f(key, kinds):
         return field(h, ("storage", key), kinds, label)
     opt = (int, type(None))
-    return {"started": f("startedUnix", int), "running": f("tickStartedUnix", opt), "last": f("lastTickUnix", opt),
+    # THREATS STOR-GAS-1: absent on a node from before the field (then never low).
+    low, wei = st.get("gasLow"), st.get("gasWei")
+    if not isinstance(low, (bool, type(None))):
+        raise Fault(f"malformed {label}: storage.gasLow is {type(low).__name__}")
+    if not (wei is None or (isinstance(wei, str) and wei.isascii() and wei.isdigit())):
+        raise Fault(f"malformed {label}: storage.gasWei is not a decimal string")
+    return {"gas_low": low, "gas": wei,
+            "started": f("startedUnix", int), "running": f("tickStartedUnix", opt), "last": f("lastTickUnix", opt),
             "last_ok": f("lastOkUnix", opt), "failed": f("failedInARow", int),
             "cls": f("lastErrorClass", (str, type(None))), "every": f("everySecs", int),
             "answer_failed": f("answerFailed", int), "unanswerable": f("unanswerable", int)}
@@ -956,6 +991,8 @@ def tick_checks(cfg, seen, now):
     stale, worst = [], None
     failing, worst_failed = [], 0
     missed, total_missed = [], 0
+    low = [f"{name}: {x['gas']} wei, under the node's reserve (it sends only its own answers)"
+           for name, x in loops if x["gas_low"]]
     for name, x in loops:
         if x["running"] is not None:
             ref, limit = x["running"], c["tick_run_max_s"]
@@ -991,11 +1028,13 @@ def tick_checks(cfg, seen, now):
         out.append(ok("storage.tick_age", value, limit))
     if not loops:
         why = "no readable storage loop (storage.tick_age)"
-        return out + [skip("storage.tick_failing", why), skip("storage.answers", why)]
+        return out + [skip("storage.tick_failing", why), skip("storage.answers", why), skip("storage.gas", why)]
     out.append(bad("storage.tick_failing", worst_failed, c["failed_in_a_row_max"], "; ".join(failing)) if failing
                else ok("storage.tick_failing", worst_failed, c["failed_in_a_row_max"]))
     out.append(bad("storage.answers", total_missed, 0, "; ".join(missed)) if missed
                else ok("storage.answers", 0, 0))
+    out.append(bad("storage.gas", len(low), 0, "; ".join(low) + ": top up the operator key") if low
+               else ok("storage.gas", 0, 0))
     return out
 
 

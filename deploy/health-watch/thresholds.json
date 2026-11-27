@@ -43,7 +43,10 @@
     "level3_pending_for_max_s": 300,
     "level3_pending_max": 20,
     "level3_refused_new_max": 0,
-    "level3_retrying_max": 0
+    "level3_retrying_max": 0,
+    "_intake": "THREATS INTAKE-OBS-1: /v1/health intake (crates/onyx-api/src/submit.rs fn health_json), percent used. The journal takes 10,000 proposals and then refuses every new one until entries are archived by hand; the server takes 500 a day from all clients together and then refuses until 00:00 UTC. Both alert above 79 percent, the mark at which the node writes its own warning line, so the operator hears of it before a proposer is refused. A node with the intake off, or one from before this field, prints a skip line.",
+    "intake_recorded_max_pct": 79,
+    "intake_day_max_pct": 79
   },
   "rpc": {
     "_about": "The chain node (JSON-RPC). The limits are in blocks, so they follow the block time. sepolia.base.org's finalized head ran 500 to 1,004 blocks behind latest on 2026-10-15/16 at 2 s blocks (17 to 33 min; a sawtooth: batches post, then L1 finalizes them). On 2026-10-27 blocks came every 0.2 s (10,000 blocks in 2,000 s) and the lag was 5,074 blocks (17 min), so the old 3,600-block limit alerted on normal batching (THREATS NL5-2). The limit, 36,000 blocks, is 2 h at 0.2 s, over 3x the largest lag measured in time; past it finality has stalled and the indexer, which reads only finalized blocks, stops seeing new roots.",

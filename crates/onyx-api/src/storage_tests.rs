@@ -97,6 +97,8 @@ struct Fake {
     /// The first epoch the `NodeSet` log of `nodes` names (1 unless a test
     /// needs the list in force at epoch 0 too).
     list_from: u64,
+    /// `eth_getBalance` of any address, in wei (none: the read fails).
+    balance: Option<u128>,
     /// The signed book: digest -> (key, fact accepted on this report).
     book_reports: BTreeMap<Hash32, (Hash32, bool)>,
     /// The book's keys: key -> (registered, suspended).
@@ -182,6 +184,10 @@ impl JsonRpc for FakeChain {
             Ok(match method {
                 "eth_blockNumber" => json!(format!("0x{:x}", f.block)),
                 "eth_chainId" => json!(format!("0x{:x}", f.chain_id)),
+                "eth_getBalance" => match f.balance {
+                    Some(b) => json!(format!("0x{b:x}")),
+                    None => return Err("HTTP 429".to_string()),
+                },
                 "eth_getBlockByNumber" => {
                     let tag = p[0].as_str().unwrap_or_default();
                     let n = if tag == "safe" {
@@ -684,6 +690,7 @@ fn setup_with(n: usize, publisher: World, m: Manifest) -> Setup {
             rules: RULES_VERSION,
             old_list: None,
             list_from: 1,
+            balance: Some(1_000_000_000_000_000),
             book_reports: BTreeMap::new(),
             book_keys: BTreeMap::new(),
             book_seqs: BTreeMap::new(),
@@ -5131,4 +5138,88 @@ fn adr_0067_the_largest_catalog_proof_fits_the_answer_cap() {
         MAX_MANIFEST_ANSWER,
         4 * onyx_bulk::manifest::MAX_MANIFEST_BYTES + 64 * 1024
     );
+}
+
+/// THREATS STOR-GAS-1: with a gas reserve set, a keeper whose balance is
+/// under it sends only its own answers: no seed, no settlement of another
+/// node's miss. `/v1/health` shows the balance and `gasLow`. With the
+/// balance back above the reserve it records the seed again. A balance the
+/// chain node does not give holds nothing back, and no reserve means no rule.
+#[tokio::test]
+async fn stor_gas_1_below_its_reserve_a_node_sends_only_its_own_answers() {
+    let seed_sel = abi::selector("recordSeed(uint64)");
+    let kinds = |tx: &Sent| -> Vec<[u8; 4]> {
+        tx.0.lock()
+            .expect("lock")
+            .iter()
+            .map(|d| [d[0], d[1], d[2], d[3]])
+            .collect()
+    };
+    let cfg = |me: NodeId| StorageNodeConfig {
+        contract: CONTRACT,
+        node: me,
+        fetch: true,
+        keeper: true,
+        fetches_per_tick: 64,
+    };
+    // Epoch 3 has no seed yet and the head is inside its seed window.
+    let s = setup(5).await;
+    let own = world();
+    own.node.anchor(&sign(&s.manifest));
+    s.chain.0.lock().expect("lock").balance = Some(40);
+    let tx = Arc::new(Sent::default());
+    let low = Arc::new(
+        StorageNode::new(
+            reader(&s),
+            tx.clone(),
+            net(&s, &[("http://publisher", Peer::Good)]),
+            own.store.clone(),
+            cfg(s.nodes[0]),
+        )
+        .with_gas_reserve(50),
+    );
+    let t = low.tick().await.expect("tick");
+    assert_eq!((t.seeds, t.settled), (0, 0));
+    assert!(!kinds(&tx).contains(&seed_sel), "no seed below the reserve");
+    let st = health_of(Some(low.clone())).await["storage"].clone();
+    assert_eq!((&st["gasWei"], &st["gasLow"]), (&json!("40"), &json!(true)));
+    // Topped up: the same node records the seed.
+    s.chain.0.lock().expect("lock").balance = Some(50);
+    let t = low.tick().await.expect("tick");
+    assert_eq!(t.seeds, 1);
+    assert!(kinds(&tx).contains(&seed_sel));
+    let st = health_of(Some(low.clone())).await["storage"].clone();
+    assert_eq!(
+        (&st["gasWei"], &st["gasLow"]),
+        (&json!("50"), &json!(false))
+    );
+    clean(&s, &own);
+
+    // An unread balance holds nothing back; with no reserve `gasLow` is null.
+    for (balance, reserve) in [(None, 50u128), (Some(1), 0)] {
+        let s = setup(5).await;
+        let own = world();
+        own.node.anchor(&sign(&s.manifest));
+        s.chain.0.lock().expect("lock").balance = balance;
+        let tx = Arc::new(Sent::default());
+        let node = Arc::new(
+            StorageNode::new(
+                reader(&s),
+                tx.clone(),
+                net(&s, &[("http://publisher", Peer::Good)]),
+                own.store.clone(),
+                cfg(s.nodes[0]),
+            )
+            .with_gas_reserve(reserve),
+        );
+        let t = node.tick().await.expect("tick");
+        assert_eq!(t.seeds, 1, "{balance:?} {reserve}");
+        let st = health_of(Some(node)).await["storage"].clone();
+        assert_eq!(st["gasLow"], Value::Null);
+        assert_eq!(
+            st["gasWei"],
+            balance.map_or(Value::Null, |b| json!(b.to_string()))
+        );
+        clean(&s, &own);
+    }
 }

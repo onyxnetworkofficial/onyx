@@ -41,6 +41,7 @@
 | [`check-a-proof.md`](check-a-proof.md) | Check a proof on macOS, Windows or Linux with the ready-made onyx-check: download, SHA-256, first start, the command |
 | [`contributor-loop.md`](contributor-loop.md) | The contributor loop (CL1-CL10): easy data contribution, one system for users |
 | [`desktop-app.md`](desktop-app.md) | The Onyx desktop app: download, install (unsigned-installer steps), use, what stays on your computer (CL10) |
+| [`hardening-plan.md`](hardening-plan.md) | Phase H (hardening before a main network): the order of work and what only the owner decides |
 | [`join.md`](join.md) | Join a round as an independent observer: the join kit, from key to sealed reveal (NL16) |
 | [`north-star-loop.md`](north-star-loop.md) | The north star work loop (NL0-NL5): items, results, log |
 | [`ops/`](ops/) | Running Onyx: configuration, deployment, rehearsals, runbooks, launch checklist |

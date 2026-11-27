@@ -498,6 +498,9 @@ pub struct ApiState {
     /// The storage-node loop (ADR-0060), for `/v1/health` (THREATS
     /// OBS-STORAGE-1). Set with [`ApiState::with_storage`].
     pub storage: Option<Arc<storage::StorageNode>>,
+    /// The proposal intake (ROADMAP S5), for `/v1/health` (THREATS
+    /// INTAKE-OBS-1). Set with [`ApiState::with_intake`].
+    pub intake: Option<Arc<submit::SubmitStore>>,
     inflight: Arc<Semaphore>,
     /// The [`local_reserve`] permits, apart from `inflight`; both together
     /// are `max_concurrency`.
@@ -559,6 +562,7 @@ impl ApiState {
             prepaid: None,
             observe: None,
             storage: None,
+            intake: None,
         })
     }
 
@@ -668,6 +672,14 @@ impl ApiState {
     /// a stuck or failing loop no longer answers like a healthy one.
     pub fn with_storage(mut self, node: Arc<storage::StorageNode>) -> Self {
         self.storage = Some(node);
+        self
+    }
+
+    /// Report the proposal intake on `/v1/health` (THREATS INTAKE-OBS-1):
+    /// how full its journal and its budget of the day are, so a watch can
+    /// tell the operator before, not after, honest proposals are refused.
+    pub fn with_intake(mut self, store: Arc<submit::SubmitStore>) -> Self {
+        self.intake = Some(store);
         self
     }
 }
@@ -1929,6 +1941,8 @@ async fn health(State(state): State<Arc<ApiState>>) -> Response {
         "observe": state.observe.as_ref().map(|o| o.health((state.clock)())),
         // THREATS OBS-STORAGE-1: the storage-node loop (null outside storage mode).
         "storage": state.storage.as_ref().map(|s| s.status_json()),
+        // THREATS INTAKE-OBS-1: the proposal intake's journal and day budget (null when off).
+        "intake": state.intake.as_ref().map(|s| s.health_json()),
     }))
     .into_response();
     r.headers_mut()

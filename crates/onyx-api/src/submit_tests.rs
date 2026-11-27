@@ -1464,3 +1464,47 @@ async fn a_cross_site_or_non_json_proposal_is_refused_and_costs_no_budget() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(store.recorded(), 1);
 }
+
+/// THREATS INTAKE-OBS-1: the intake's `/v1/health` object counts the journal
+/// against its cap and the proposals recorded today against the server's
+/// budget of the day, so a watch can tell the operator before honest
+/// proposals are refused. A refused proposal counts in neither.
+#[tokio::test]
+async fn intake_obs_1_health_counts_the_journal_and_the_days_budget() {
+    let distinct = |n: usize| {
+        let mut e = example();
+        e["title"] = format!("Health {n}").into();
+        bytes(&e)
+    };
+    let store = store_at(
+        &test_dir("submit-health"),
+        None,
+        SubmitLimits {
+            submit_per_minute: 100,
+            submit_per_day: 2,
+            global_submit_per_minute: 1_000,
+            global_submit_per_day: 3,
+            max_recorded: 50,
+            ..SubmitLimits::default()
+        },
+    );
+    assert_eq!(
+        store.health_json(),
+        json!({"recorded": 0, "maxRecorded": 50, "today": 0, "perDay": 3})
+    );
+    let app = routes(store.clone());
+    for n in 1..=2 {
+        let (s, _, b) = call(&app, "POST", "/v1/submit", "198.51.100.50", distinct(n)).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+    // Refused by the client's own quota of the day: no unit of the server's.
+    let (s, _, b) = call(&app, "POST", "/v1/submit", "198.51.100.50", distinct(3)).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::TOO_MANY_REQUESTS, Some("daily_quota"))
+    );
+    assert_eq!(
+        store.health_json(),
+        json!({"recorded": 2, "maxRecorded": 50, "today": 2, "perDay": 3})
+    );
+}

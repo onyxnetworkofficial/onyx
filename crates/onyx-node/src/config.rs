@@ -996,6 +996,14 @@ pub struct StorageConfig {
     /// `ONYX_STORAGE_REMOVALS_EVERY_SECS` (default 3600, 300..=86400):
     /// seconds between learn passes.
     pub removals_every_secs: u64,
+    /// `ONYX_STORAGE_MAX_FEE_WEI` (default: the node's `ONYX_MAX_FEE_GWEI`):
+    /// the fee cap per gas, in wei, of every transaction the storage node
+    /// sends. Above it nothing is sent, so a fee jump cannot empty the
+    /// operator's gas (THREATS STOR-GAS-1); never above the node's own cap.
+    pub max_fee_wei: Option<u128>,
+    /// `ONYX_STORAGE_GAS_RESERVE_WEI` (default 0: off): below this balance
+    /// the node sends only its own answers and declines.
+    pub gas_reserve_wei: u128,
 }
 
 /// Most `ONYX_STORAGE_CATALOG_NODES` (each is asked about every dataset).
@@ -1014,6 +1022,8 @@ impl StorageConfig {
             "ONYX_STORAGE_REMOVALS",
             "ONYX_STORAGE_CATALOG_NODES",
             "ONYX_STORAGE_REMOVALS_EVERY_SECS",
+            "ONYX_STORAGE_MAX_FEE_WEI",
+            "ONYX_STORAGE_GAS_RESERVE_WEI",
         ];
         let Some(contract) = get("ONYX_STORAGE_CONTRACT")
             .map(|v| v.trim().to_string())
@@ -1105,10 +1115,26 @@ impl StorageConfig {
                 "ONYX_STORAGE_CATALOG_NODES: at most {MAX_CATALOG_NODES} nodes"
             ));
         }
+        let wei = |k: &str, min: u128| -> Result<Option<u128>, String> {
+            match get(k) {
+                None => Ok(None),
+                Some(v) => v
+                    .trim()
+                    .parse::<u128>()
+                    .ok()
+                    .filter(|n| (min..=1_000_000_000_000_000_000).contains(n))
+                    .map(Some)
+                    .ok_or_else(|| format!("{k} must be {min}..=1000000000000000000 (wei)")),
+            }
+        };
+        let max_fee_wei = wei("ONYX_STORAGE_MAX_FEE_WEI", 1)?;
+        let gas_reserve_wei = wei("ONYX_STORAGE_GAS_RESERVE_WEI", 0)?.unwrap_or(0);
         Ok(Some(StorageConfig {
             contract,
             node,
             key_file,
+            max_fee_wei,
+            gas_reserve_wei,
             from_block: num("ONYX_STORAGE_FROM_BLOCK", 0, 0, u64::MAX >> 1)?,
             every_secs: num("ONYX_STORAGE_EVERY_SECS", 15, 1, 3_600)?,
             fetch: switch("ONYX_STORAGE_FETCH", true)?,

@@ -4323,6 +4323,23 @@ async fn a_served_metric_row_never_costs_more_than_was_paid() {
 
 /// M7-L48-F2: `X-Forwarded-For` is believed only from a trusted proxy, and
 /// then the right-most address outside the trusted ranges is the client.
+/// THREATS AGT-IPV6-1: a service behind the trusted proxy (the agent
+/// connector) must forward its user's address itself. The rate key of an
+/// IPv6 address (`a:b:c:d::/64`) is no address: forwarded, it names no
+/// client, so every such user would share the proxy's own budget. The
+/// address itself gives each /64 its own key.
+#[test]
+fn agt_ipv6_1_a_forwarded_rate_key_names_no_client_and_the_address_does() {
+    let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
+    let trusted: [Cidr; 1] = ["127.0.0.1".parse().expect("cidr")];
+    let proxy = ip("127.0.0.1");
+    assert!(forwarded_ip("2001:db8:1:2::/64").is_err());
+    assert_eq!(client_ip(proxy, &["2001:db8:1:2::/64"], &trusted), proxy);
+    let user = client_ip(proxy, &["2001:db8:1:2:aaaa::1"], &trusted);
+    assert_eq!(user, ip("2001:db8:1:2:aaaa::1"));
+    assert_eq!(client_key(user), "2001:db8:1:2::/64");
+}
+
 #[test]
 fn client_ip_takes_the_right_most_untrusted_forwarded_address() {
     let ip = |s: &str| -> IpAddr { s.parse().expect("ip") };

@@ -319,7 +319,7 @@ fn submission_methods_body_caps_and_all_extra_routes_match_the_node() {
             > ApiConfig::default().request_timeout.as_secs()
     );
     let app = include_str!("../src/app.rs");
-    assert!(app.contains("crate::submissions::routes(c.submissions.as_deref())"));
+    assert!(app.contains("crate::submissions::open(c.submissions.as_deref())"));
     assert!(app.contains(".merge(intake)"));
     assert!(app.contains("crate::pointers::routes(c.publisher_pointers.as_deref())"));
     assert!(app.contains(".merge(pointers)"));
@@ -567,4 +567,55 @@ fn no_usage_route_exists_and_none_could_be_proxied() {
     );
     // The API's own file proxies nothing outside its three matchers.
     assert!(lines().contains(&"respond \"not found\" 404"));
+}
+
+/// The sandbox for the distribution's `caddy.service` on the hosted server (THREATS HOST-CADDY-1,
+/// READINESS A39): the stock unit rated 8.8 "EXPOSED" in `systemd-analyze security`. Caddy is the
+/// one process that faces the internet, so it writes only its certificate store, keeps only the
+/// capability to bind ports 80 and 443, and cannot gain privileges.
+const CADDY_DROPIN: &str =
+    include_str!("../../../deploy/systemd/caddy.service.d/onyx-hardening.conf");
+const DEPLOY_API: &str = include_str!("../../../scripts/deploy-api.sh");
+
+#[test]
+fn host_caddy_1_the_proxy_runs_in_a_sandbox() {
+    let set: Vec<&str> = CADDY_DROPIN
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(set.first(), Some(&"[Service]"), "a [Service] drop-in");
+    for want in [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictNamespaces=yes",
+        "RestrictSUIDSGID=yes",
+        "MemoryDenyWriteExecute=yes",
+        "SystemCallFilter=@system-service",
+        "SystemCallFilter=~@privileged",
+        "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
+        "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+        "IPAddressDeny=169.254.0.0/16 fe80::/10",
+    ] {
+        assert!(set.contains(&want), "{want} missing from the Caddy sandbox");
+    }
+    let rw: Vec<&str> = set
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("ReadWritePaths="))
+        .collect();
+    assert_eq!(
+        rw,
+        ["ReadWritePaths=/var/lib/caddy"],
+        "only the certificate store"
+    );
+    // The deploy ships it and takes it out again when Caddy does not serve with it.
+    assert!(DEPLOY_API.contains("deploy/systemd/caddy.service.d/onyx-hardening.conf"));
+    assert!(DEPLOY_API.contains("caddy did not serve with its sandbox: removing the drop-in"));
 }

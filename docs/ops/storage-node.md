@@ -108,6 +108,7 @@ answers like a healthy one. Times are unix seconds on this host's clock.
 |---|---|
 | `node` | This node's id |
 | `epoch`, `wanted`, `held`, `fetched`, `fetchFailed`, `answered`, `answerFailed`, `unanswerable`, `seeds`, `settled`, `declined` | The last tick that ended well: its epoch, shards placed here now or next epoch, of those held, fetched and failed fetches, answers sent, answers whose send failed (out of gas, a fee cap, a nonce), challenges it could not answer (shard not held or not provable), seeds recorded, misses settled and shards declined |
+| `gasWei`, `gasLow` | The operator key's balance in wei as the last pass read it (a decimal string; null when unread), and whether it is under `ONYX_STORAGE_GAS_RESERVE_WEI` (null with no reserve set) |
 | `startedUnix` | When the node started |
 | `tickStartedUnix` | When the running tick began; null between ticks |
 | `lastTickUnix` | When the last tick ended, well or not; null before the first, which waits a random part of the period |
@@ -182,4 +183,4 @@ it. The node deletes no shard file today. Never prune shard files by hand.
 `https://<domain>/storage/nI/` (read routes only) and proxies it to `127.0.0.1:820I`. Every node
 is a keeper (it reports other nodes' misses; with one keeper, misses went unreported when that node
 had no gas: docs/STORAGE-NETWORK.md "Third live run"). A node pays gas for every answer: keep its
-key funded, and read `scripts/storage-sepolia.sh gas`. Logs: `journalctl -u onyx-storage@n1`.
+key funded, and read `scripts/storage-sepolia.sh gas`. Two settings guard the key (THREATS STOR-GAS-1, docs/ops/config.md): `ONYX_STORAGE_MAX_FEE_WEI`, a fee cap per gas above which the node sends nothing (a fee jump then costs missed answers for its length, not the whole balance), and `ONYX_STORAGE_GAS_RESERVE_WEI`, a balance below which it sends only its own answers and declines. `/v1/health` shows `storage.gasWei` and `storage.gasLow`; the health watch alerts on `storage.gas`. Logs: `journalctl -u onyx-storage@n1`.

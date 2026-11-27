@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 /// Open the explicitly configured ledger. The parent directory must already exist and be
 /// private to the operator. Unset is an empty router; a bad path fails startup.
-pub fn routes(path: Option<&Path>) -> std::io::Result<Router> {
+///
+/// Returns the routes, and the store itself for `/v1/health` (`ApiState::with_intake`, THREATS
+/// INTAKE-OBS-1); `None` when the intake is off.
+pub fn open(path: Option<&Path>) -> std::io::Result<(Router, Option<Arc<SubmitStore>>)> {
     match path {
-        None => Ok(Router::new()),
+        None => Ok((Router::new(), None)),
         Some(path) => {
             let store = SubmitStore::open(
                 path,
@@ -17,7 +20,8 @@ pub fn routes(path: Option<&Path>) -> std::io::Result<Router> {
             )?;
             // ROADMAP S5: one warning line at start when the journal is near its recorded cap.
             store.warn_if_near_cap();
-            Ok(onyx_api::submit::routes(Arc::new(store)))
+            let store = Arc::new(store);
+            Ok((onyx_api::submit::routes(store.clone()), Some(store)))
         }
     }
 }

@@ -124,7 +124,9 @@ export function createHttpServer({ env = process.env, fetch, now = Date.now, pay
 		sessions.set(id, s);
 		return s;
 	};
-	const newSession = (addr) => {
+	// `addr` is the rate key (an IPv6 address by its /64); `peer` the address itself, which the node
+	// can read in X-Forwarded-For (a "/64" key is no address: the node would not count the user).
+	const newSession = (addr, peer = addr) => {
 		while (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
 		const id = randomUUID();
 		const own = limiter(MAX_RUNNING_SESSION);
@@ -136,7 +138,7 @@ export function createHttpServer({ env = process.env, fetch, now = Date.now, pay
 			if (proposals.size > 10_000) proposals.delete(proposals.keys().next().value);
 		}
 		// The node counts this session's calls against its user's address (THREATS L19-R1 L1).
-		const client = createClient({ ...clientOptions, forwardedFor: addr });
+		const client = createClient({ ...clientOptions, forwardedFor: peer });
 		const state = { tools, client, env, write, remote: true, instructions, rounds, now, free: !payments, checker, answers: answerStore(), limit: (task) => own(() => limit(task)), proposals: p, seen: now() };
 		sessions.set(id, state);
 		return { id, state };
@@ -159,7 +161,8 @@ export function createHttpServer({ env = process.env, fetch, now = Date.now, pay
 			if (url.pathname !== path) return send(res, 404, { error: 'not found' });
 			const origin = req.headers.origin;
 			if (origin !== undefined && !origins.has(origin)) return send(res, 403, { error: 'origin not allowed' });
-			const addr = rateKey(clientAddress(req, trusted));
+			const peer = clientAddress(req, trusted);
+			const addr = rateKey(peer);
 			if (!rate.take(addr)) return rpcError(res, 429, -32000, 'too many requests', { 'retry-after': '10' });
 			if (req.method === 'GET') return send(res, 405, undefined, { allow: 'POST, DELETE' });
 			const sid = req.headers['mcp-session-id'];
@@ -188,7 +191,7 @@ export function createHttpServer({ env = process.env, fetch, now = Date.now, pay
 			let state;
 			const headers = {};
 			if (msg?.method === 'initialize') {
-				const s = newSession(addr);
+				const s = newSession(addr, peer);
 				state = s.state;
 				headers['mcp-session-id'] = s.id;
 			} else {

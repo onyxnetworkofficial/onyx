@@ -1170,8 +1170,12 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
             return Err("ONYX_STORAGE_CONTRACT needs the bulk store (ONYX_BULK_DIR and the manifest's signedBook)".into());
         };
         let k = read_key_file(&sc.key_file)?;
+        // THREATS STOR-GAS-1: the storage node's own fee cap, never above the node's.
+        let fee_cap = sc
+            .max_fee_wei
+            .map_or(c.max_fee_per_gas, |w| w.min(c.max_fee_per_gas));
         let tx = Sender::new(rpc(&c), d.chain_id, k)
-            .map(|s| s.with_fee_limits(c.max_fee_per_gas, c.max_gas))
+            .map(|s| s.with_fee_limits(fee_cap, c.max_gas))
             .ok_or_else(|| "ONYX_STORAGE_KEY_FILE is not a valid secp256k1 key".to_string())?;
         let me = onyx_storage::NodeId(onyx_core::Hash32(sc.node));
         let operator = tx.address();
@@ -1201,6 +1205,7 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
                     fetches_per_tick: sc.fetches_per_tick,
                 },
             )
+            .with_gas_reserve(sc.gas_reserve_wei)
             // Slice 2a: its own transport, a short deadline per call.
             .with_learn(
                 sc.catalog_nodes.clone(),
@@ -1235,8 +1240,12 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         ));
     }
     // Open before binding the listener; damaged/locked intake must fail startup.
-    let intake = crate::submissions::routes(c.submissions.as_deref())
+    let (intake, intake_store) = crate::submissions::open(c.submissions.as_deref())
         .map_err(|e| format!("ONYX_SUBMISSIONS: {e}"))?;
+    // THREATS INTAKE-OBS-1: /v1/health shows how full the intake is.
+    if let Some(store) = intake_store {
+        state = state.with_intake(store);
+    }
     // ADR-0066 item 7: publisher pointers, off unless ONYX_PUBLISHER_POINTERS names their
     // journal; a damaged or locked one fails startup like the intake's.
     let pointers = crate::pointers::routes(c.publisher_pointers.as_deref())

@@ -74,6 +74,23 @@ pub const MAX_CATALOG_BODY: usize = 2 * cat::MAX_CATALOG_BYTES + 64 * 1024;
 pub const MAX_MANIFEST_BODY: usize = 2 * onyx_bulk::manifest::MAX_MANIFEST_BYTES + 64 * 1024;
 /// Uploads (manifests and shards) handled at once; more wait.
 pub const MAX_UPLOADS: usize = 2;
+/// Upload slots one client address holds at once (THREATS BULK-UP-1): one
+/// address with slow bodies can no longer hold every slot.
+pub const MAX_UPLOADS_PER_CLIENT: u32 = 1;
+/// One more upload slot, only for a caller on the host itself (no forwarded
+/// address through the trusted proxy), so remote uploaders cannot shut the
+/// operator's own publishing out (as `local_reserve` does for requests).
+pub const LOCAL_UPLOADS: usize = 1;
+/// Refused uploads one client address may send a minute (a body that is no
+/// manifest, catalog or shard, a bad signature, a report the book does not
+/// hold, an upload that ran into its deadline). Past it an upload answers
+/// 429 before its body is read, a slot is taken or the chain is read
+/// (THREATS BULK-UP-1). A publisher that waits for its anchor to be final
+/// asks about 4 times a minute.
+pub const UPLOAD_REFUSALS_PER_MINUTE: u32 = 12;
+/// Client scopes the refusal counts are kept for; past it only the running
+/// minute's are kept.
+const UPLOAD_REFUSAL_KEYS: usize = 8192;
 /// Deadline of one upload, body included.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Shards loaded (read, checked, tree built) at once for queries.
@@ -942,6 +959,13 @@ pub struct BulkStore {
     loaded: Mutex<Vec<(LoadKey, Arc<Loaded>)>>,
     loads: tokio::sync::Semaphore,
     uploads: tokio::sync::Semaphore,
+    /// [`LOCAL_UPLOADS`].
+    local_uploads: tokio::sync::Semaphore,
+    /// Upload slots held per client scope ([`MAX_UPLOADS_PER_CLIENT`]).
+    upload_holders: Mutex<BTreeMap<String, u32>>,
+    /// Refused uploads per client scope: (minute on `now`, count)
+    /// ([`UPLOAD_REFUSALS_PER_MINUTE`]).
+    upload_refusals: Mutex<BTreeMap<String, (u64, u32)>>,
     touched: Mutex<BTreeMap<Hash32, u64>>,
     /// Report digest -> (host time of the last chain read, whether it held):
     /// one read covers every manifest a catalog anchors.
@@ -1184,6 +1208,9 @@ impl BulkStore {
             loaded: Mutex::new(Vec::new()),
             loads: tokio::sync::Semaphore::new(MAX_LOADS),
             uploads: tokio::sync::Semaphore::new(MAX_UPLOADS),
+            local_uploads: tokio::sync::Semaphore::new(LOCAL_UPLOADS),
+            upload_holders: Mutex::new(BTreeMap::new()),
+            upload_refusals: Mutex::new(BTreeMap::new()),
             touched: Mutex::new(BTreeMap::new()),
             rechecked: Mutex::new(BTreeMap::new()),
             catalogs: RwLock::new(BTreeMap::new()),
@@ -5031,12 +5058,140 @@ async fn successor(
     used(None, r)
 }
 
-async fn upload<F, Fut>(store: &BulkStore, f: F) -> Response
+/// Who uploads: the client key when the per-client limits count the caller
+/// (`None`: a caller on the host itself, or an in-process test).
+struct Uploader(Option<String>);
+
+/// The uploader of a request, from what [`crate::client_limited`] set. A
+/// client key with no count mark is counted (it fails closed).
+fn uploader(
+    client: Option<Extension<ClientKey>>,
+    admitted: Option<Extension<crate::Admitted>>,
+) -> Uploader {
+    let counted = admitted.map_or(client.is_some(), |Extension(a)| a.counted);
+    Uploader(client.filter(|_| counted).map(|Extension(c)| c.0))
+}
+
+/// A client's upload slot: given back when dropped, whatever ends the upload.
+struct UploadPlace<'a> {
+    store: &'a BulkStore,
+    keys: Vec<String>,
+}
+
+impl Drop for UploadPlace<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut h) = self.store.upload_holders.lock() {
+            for k in &self.keys {
+                if let Some(n) = h.get_mut(k) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        h.remove(k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl BulkStore {
+    /// Take `client`'s upload slot; `None` when it holds
+    /// [`MAX_UPLOADS_PER_CLIENT`] already. An IPv6 /64 also counts as its
+    /// /56 and /48 ([`rate_scopes`]), and a wider scope holds no more than
+    /// one address does: there are only [`MAX_UPLOADS`] slots.
+    fn upload_place(&self, client: &str) -> Option<UploadPlace<'_>> {
+        let keys: Vec<String> = rate_scopes(client, MAX_UPLOADS_PER_CLIENT)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let mut h = self.upload_holders.lock().ok()?;
+        if keys
+            .iter()
+            .any(|k| h.get(k).copied().unwrap_or(0) >= MAX_UPLOADS_PER_CLIENT)
+        {
+            return None;
+        }
+        for k in &keys {
+            *h.entry(k.clone()).or_insert(0) += 1;
+        }
+        Some(UploadPlace { store: self, keys })
+    }
+
+    /// Whether `client` used up [`UPLOAD_REFUSALS_PER_MINUTE`] this minute.
+    fn upload_refusals_spent(&self, client: &str) -> bool {
+        let minute = (self.now)() / 60;
+        let Ok(r) = self.upload_refusals.lock() else {
+            return true;
+        };
+        rate_scopes(client, UPLOAD_REFUSALS_PER_MINUTE)
+            .iter()
+            .any(|(k, cap)| r.get(k).is_some_and(|(m, n)| *m == minute && n >= cap))
+    }
+
+    /// Count one refused upload of `client`.
+    fn note_upload_refusal(&self, client: &str) {
+        let minute = (self.now)() / 60;
+        let Ok(mut r) = self.upload_refusals.lock() else {
+            return;
+        };
+        if r.len() >= UPLOAD_REFUSAL_KEYS {
+            r.retain(|_, (m, _)| *m == minute);
+        }
+        for (k, _) in rate_scopes(client, UPLOAD_REFUSALS_PER_MINUTE) {
+            if r.len() >= UPLOAD_REFUSAL_KEYS && !r.contains_key(&k) {
+                continue;
+            }
+            let e = r.entry(k).or_insert((minute, 0));
+            if e.0 != minute {
+                *e = (minute, 0);
+            }
+            e.1 = e.1.saturating_add(1);
+        }
+    }
+}
+
+/// One upload under the store's limits (THREATS BULK-UP-1, CL5-10, CL5-12).
+/// A counted client that spent its refusals this minute is answered 429
+/// first; it holds one slot at most; the slots are [`MAX_UPLOADS`] for
+/// everyone and [`LOCAL_UPLOADS`] more for a caller on the host. A refused
+/// upload (any 4xx but a 429, or the deadline) counts against its client.
+async fn upload<F, Fut>(store: &BulkStore, who: Uploader, f: F) -> Response
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(StatusCode, Value), ApiError>>,
 {
-    let Ok(_permit) = store.uploads.try_acquire() else {
+    let client = who.0.as_deref();
+    let _place = match client {
+        None => None,
+        Some(c) => {
+            if store.upload_refusals_spent(c) {
+                return ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many refused uploads from this address; try again in a minute",
+                )
+                .with_header("retry-after", "60".into())
+                .into_response();
+            }
+            let Some(place) = store.upload_place(c) else {
+                return ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "an upload from this address is in progress; send one at a time",
+                )
+                .with_header("retry-after", "1".into())
+                .into_response();
+            };
+            Some(place)
+        }
+    };
+    let permit = store.uploads.try_acquire().or_else(|full| {
+        if client.is_none() {
+            store.local_uploads.try_acquire()
+        } else {
+            Err(full)
+        }
+    });
+    let Ok(_permit) = permit else {
         return ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded",
@@ -5047,19 +5202,36 @@ where
     };
     match tokio::time::timeout(UPLOAD_TIMEOUT, f()).await {
         Ok(Ok((s, v))) => no_store(s, v),
-        Ok(Err(e)) => e.into_response(),
-        Err(_) => ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "timeout",
-            "the upload took too long",
-        )
-        .into_response(),
+        Ok(Err(e)) => {
+            if let Some(c) = client {
+                if e.status.is_client_error() && e.status != StatusCode::TOO_MANY_REQUESTS {
+                    store.note_upload_refusal(c);
+                }
+            }
+            e.into_response()
+        }
+        Err(_) => {
+            if let Some(c) = client {
+                store.note_upload_refusal(c);
+            }
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "the upload took too long",
+            )
+            .into_response()
+        }
     }
 }
 
-async fn post_manifest(State(store): State<Arc<BulkStore>>, body: Body) -> Response {
+async fn post_manifest(
+    State(store): State<Arc<BulkStore>>,
+    client: Option<Extension<ClientKey>>,
+    admitted: Option<Extension<crate::Admitted>>,
+    body: Body,
+) -> Response {
     let s = store.clone();
-    upload(&store, || async move {
+    upload(&store, uploader(client, admitted), || async move {
         let b = axum::body::to_bytes(body, MAX_MANIFEST_BODY)
             .await
             .map_err(|_| {
@@ -5099,9 +5271,14 @@ async fn post_manifest(State(store): State<Arc<BulkStore>>, body: Body) -> Respo
     .await
 }
 
-async fn post_catalog(State(store): State<Arc<BulkStore>>, body: Body) -> Response {
+async fn post_catalog(
+    State(store): State<Arc<BulkStore>>,
+    client: Option<Extension<ClientKey>>,
+    admitted: Option<Extension<crate::Admitted>>,
+    body: Body,
+) -> Response {
     let s = store.clone();
-    upload(&store, || async move {
+    upload(&store, uploader(client, admitted), || async move {
         let b = axum::body::to_bytes(body, MAX_CATALOG_BODY)
             .await
             .map_err(|_| {
@@ -5278,12 +5455,14 @@ async fn get_leaf(
 
 async fn put_shard(
     State(store): State<Arc<BulkStore>>,
+    client: Option<Extension<ClientKey>>,
+    admitted: Option<Extension<crate::Admitted>>,
     path: Result<Path<(String, String, String)>, PathRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
     let s = store.clone();
-    upload(&store, || async move {
+    upload(&store, uploader(client, admitted), || async move {
         let Path((p, d, root)) = path.map_err(|e| bad_request(e.body_text()))?;
         if !onyx_core::ids::is_dotted_id(&p) || !onyx_core::ids::is_dotted_id(&d) {
             return Err(bad_request("publisher and dataset are dotted ids"));

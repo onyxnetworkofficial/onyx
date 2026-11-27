@@ -267,6 +267,20 @@ impl SubmitStore {
         self
     }
 
+    /// The `intake` object of `/v1/health` (THREATS INTAKE-OBS-1, docs/ops/monitoring.md):
+    /// counts only. `recorded` of `maxRecorded` proposals are in the journal (at the cap
+    /// every new one is refused until entries are archived), and `today` of `perDay` were
+    /// recorded this UTC day by all clients together (at the budget every new one is
+    /// refused until 00:00 UTC; the count is kept in memory and starts at 0 with the node).
+    pub fn health_json(&self) -> serde_json::Value {
+        json!({
+            "recorded": self.recorded(),
+            "maxRecorded": self.limits.max_recorded,
+            "today": self.budgets.day_count("submit-day"),
+            "perDay": self.limits.global_submit_per_day,
+        })
+    }
+
     /// Warn when the journal is at or over [`decisions::CAP_ALERT_PERCENT`] percent of the
     /// recorded cap (ROADMAP S5): the node calls this once at start; recording calls it at each
     /// further percent. Returns the line it sent.
@@ -404,6 +418,18 @@ impl Budgets {
             *d.counts.entry(k).or_insert(0) += 1;
         }
         Ok(())
+    }
+
+    /// Units taken today from the server's own daily budget of `scope` (the `all` key of
+    /// [`Budgets::take_day`]); 0 when the last unit was taken on an earlier UTC day.
+    pub(crate) fn day_count(&self, scope: &str) -> u32 {
+        let day = now_secs() / 86_400;
+        self.daily
+            .lock()
+            .ok()
+            .filter(|d| d.day == day)
+            .and_then(|d| d.counts.get(&format!("{scope}:all")).copied())
+            .unwrap_or(0)
     }
 
     /// Give back the unit [`Budgets::take_day`] took with the same arguments, today (review

@@ -42,6 +42,7 @@ DOCS = {
     "TRACKER.md": "The vision, every idea, and the decision log",
     "READINESS.md": "What stands before a public beta, outside publishers and real money",
     "contributor-loop.md": "The contributor loop (CL1-CL10): easy data contribution, one system for users",
+    "hardening-plan.md": "Phase H (hardening before a main network): the order of work and what only the owner decides",
     "north-star-loop.md": "The north star work loop (NL0-NL5): items, results, log",
     "desktop-app.md": "The Onyx desktop app: download, install (unsigned-installer steps), use, what stays on your computer (CL10)",
     "check-a-proof.md": "Check a proof on macOS, Windows or Linux with the ready-made onyx-check: download, SHA-256, first start, the command",

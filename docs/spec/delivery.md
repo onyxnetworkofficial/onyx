@@ -500,7 +500,10 @@ body, built by the server and checked by every client, the browser included).
   of removals from it (ADR-0059 amendment 4 item 5a slice 2a, docs/spec/bulk-datasets.md R-BULK-15).
 - `POST /v1/bulk/manifests` (`{manifest, report}` in hex) and
   `PUT /v1/bulk/{publisher}/{dataset}/shards/{root}` (the shard file) are mounted outside the 12 s
-  request deadline (300 s, two uploads at a time); see docs/spec/bulk-datasets.md for every rule.
+  request deadline (300 s, two uploads at a time; one client address holds one of the two and
+  gets 12 refused uploads a minute, then `429 rate_limited` before its body is read; a caller on
+  the node's own host has one more slot, THREATS BULK-UP-1); see docs/spec/bulk-datasets.md for
+  every rule.
 
 ### Signed facts (level 3, ROADMAP C10, ADR-0028 amendment 7)
 - `GET /v1/signed/{fact}` (`fact` = `signed_fact_key`, `0x` and 64 lowercase hex digits; no query

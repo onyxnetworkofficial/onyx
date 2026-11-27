@@ -6,12 +6,16 @@
 // WIDTHS=390,1280 and AUDIT_PAGES=data,api pick widths and pages; NO_LINKS=1 skips the link check)
 import { chromium } from 'playwright-core';
 import { createRequire } from 'node:module';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const base = (process.argv[2] ?? 'https://onyx.cryptagraph.com').replace(/\/$/, '');
 const out = process.argv[3] ?? 'live-audit';
-const ALL = ['', 'how-it-works', 'data', 'markets', 'submit', 'run', 'reserves', 'explorer', 'labels', 'api'];
+// Every page of src/routes; the script stops if a page folder is missing here.
+const ALL = ['', 'how-it-works', 'data', 'datasets', 'markets', 'arena', 'publish', 'submit', 'run', 'download', 'reserves', 'explorer', 'labels', 'api', 'about'];
+const routeDirs = (await readdir(new URL('../src/routes/', import.meta.url), { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith('(')).map((d) => d.name);
+const missing = routeDirs.filter((d) => !ALL.includes(d));
+if (missing.length) { console.error(`live-site: pages not in ALL: ${missing.join(', ')}`); process.exit(2); }
 const pages = process.env.AUDIT_PAGES ? ALL.filter((p) => process.env.AUDIT_PAGES.split(',').includes(p || 'home')) : ALL;
 const widths = (process.env.WIDTHS ?? '390,768,1280,1440').split(',').map(Number);
 const UA = 'onyx-dev';
@@ -83,7 +87,7 @@ if (process.env.NO_LINKS !== '1') {
 		const u = new URL(url);
 		if (u.origin === new URL(base).origin && u.hash.startsWith('#/')) {
 			const route = u.hash.slice(2).split(/[?#]/)[0].split('/')[0];
-			report.links.push({ url, from, ok: ALL.includes(route) || route === 'arena', status: 'route' });
+			report.links.push({ url, from, ok: ALL.includes(route), status: 'route' });
 			continue;
 		}
 		if (!/^https?:/.test(url)) continue;

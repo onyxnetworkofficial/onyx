@@ -540,6 +540,8 @@ test('remote: API calls carry the session user\'s address for the node\'s limit 
 	for (const [env, hdr, want] of [
 		[{}, {}, '127.0.0.1'],
 		[{ ONYX_MCP_TRUSTED_PROXY: '127.0.0.1' }, { 'x-forwarded-for': '203.0.113.7' }, '203.0.113.7'],
+		// THREATS AGT-IPV6-1: the address itself, never the connector's "/64" rate key.
+		[{ ONYX_MCP_TRUSTED_PROXY: '127.0.0.1' }, { 'x-forwarded-for': '2001:db8:1:2:aaaa::1' }, '2001:db8:1:2:aaaa::1'],
 	]) {
 		const f = fakeFetch({ status: 200, body: CHECK_OK });
 		const s = await start({ ONYX_MCP_ALLOW_PROPOSE: '1', ...env }, f);

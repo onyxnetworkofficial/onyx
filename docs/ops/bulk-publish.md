@@ -448,6 +448,7 @@ docs/ops/storage-node.md "A deal through a catalog").
 | `this key is blocked until unix N` | Your earlier application with this key was refused, and its sample's report can still be relayed | Apply with a new key, or wait until that time |
 | `this key already anchored another manifest for version N` | You built and anchored a different version N before (each version is signed under a number fixed by the dataset and version) | Never anchor two different manifests for one version: the book would suspend your key. Build the next version with `--prev` instead |
 | `bulk_not_anchored` after the wait | The anchor is not final yet, or not in this node's book | Run upload again later; check `--book` is the node's book |
+| `rate_limited` on an upload, or `overloaded` for minutes | The node takes one upload at a time from one address and 12 refused uploads a minute; or other uploaders hold both upload slots | The tool tries again by itself. Run one upload at a time from one address. The node's operator can always publish from the node's own host ("For the operator") |
 | `bulk_quota_exceeded` | The node's limit for you: your entry in its limits file, or one number for every publisher (16 GiB by default) | Ask the operator for a higher limit |
 | `bulk_publisher_not_listed` | Your key is registered, but this node's operator has not listed your publisher id, so it takes no upload from you | Ask the node's operator for an entry; registration in the book is not a grant of disk on a node |
 | `bulk_publisher_paused` | The node's operator paused your publisher id: your data is still served, new data is not taken | You can still remove a dataset (`catalog-build --remove`); ask the operator why |
@@ -530,6 +531,10 @@ slice 2, copies others made stay, and catalogs already signed keep the old leave
   --records deploy/publishers`, then restart the node with the file;
   `python3 -I scripts/check-publishers.py --limits publishers.json --max-gib <ONYX_BULK_MAX_GIB>`
   compares the node's limits file with the record.
+- When remote uploaders hold both upload slots (THREATS BULK-UP-1), publish from the node's own
+  host: an upload that reaches the node on its loopback address with no forwarded address is not
+  counted per client and has one slot of its own. From another machine, forward a local port over
+  ssh (`ssh -N -L 18080:127.0.0.1:8080 <host>`) and give the tool `--node http://127.0.0.1:18080`.
 - To stop serving a dataset, remove its folder under `ONYX_BULK_DIR/manifests/` and restart.
 - `ONYX_BULK_DIR/catalogs/<publisher>/` holds every 32nd catalog whole (`{n}.bin`) and the others
   as diffs (`{n}.diff`); never delete one in the middle (every later diff up to the next whole one

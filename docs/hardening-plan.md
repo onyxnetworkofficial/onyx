@@ -1,0 +1,40 @@
+# Phase H plan: hardening before a main network
+
+ROADMAP "Phase H" lists seven items (H1 to H7). None blocks the public test network: payments are
+off there and every node is the project's own. All of them block a main network. This page puts
+them in an order of work. It is a plan, not a record: sizes are estimates (S: under a day, M: a few
+days, L: a design with a review round), and each row is read again against the code before it is
+built. Written 2026-11-27 (READINESS C4); the rows named are in THREATS.md.
+
+## Order of work
+
+Steps 1 to 5 need no money and no outside party: one engineer builds and rehearses them on a local
+chain and on Base Sepolia. A contract change means a new deployment, new addresses in
+docs/ops/deployment.md and a new client manifest, so the contract changes are grouped.
+
+| Step | What | Rows | Size | Why here |
+|---|---|---|---|---|
+| 1 | One batch of small contract rules with their Rust mirrors, one redeploy: a panel of at least 3; a stake check on verdicts; a coordinator bond for each open round; a wrong-verdict slash that covers the rerun panel's fee; canary reveals never counted as miners; the validator cut of a case-closed shard not passed to the miners; a canary entry signed by the canary address | L9S-5, L9S-4, L9S-6, L24-F6, L9S-1, L9S-3, L9S-2 (H3, H4, H7) | 7 x S to M | Each is a rule or a check, the designs exist, and they share one redeploy |
+| 2 | Client pins: the client reads `reporter()` on chain and pins the code of OnyxDisputes and OnyxRound; the node reads a label set's level again while it runs | REV-12 (the on-chain part), L2C-2, L16-R5 (H4, H1) | S to M | Rust only; no redeploy |
+| 3 | A decision record for randomness (a public beacon such as drand, the chain's own RANDAO, or commit and reveal), then the sampling seed, the panel draw and the storage epoch seed on it | R-M4-7, M6-G1, M6-D6, STORAGE-7 (H2) | L | It unblocks private assignments, canaries that cannot be told apart, the rerun proof and availability challenges |
+| 4 | The client commits the shard in its payment, so the reporter cannot choose what a payment credits | REV-1 (H4) | M to L | A decision record first; contract, client and server |
+| 5 | A rehearsal of owner keys behind a multisig or a timelock on a local chain (registry, revenue, signed book), with a lost-key drill; panel reveals an appeal panel cannot copy | REG-1, L2C-5, M6-D5 (H1, H3) | S to M | The code needs no change for the first; the real signers are the owner's choice (below) |
+| 6 | The compiler bump, the full suite and the gas snapshot again | DEP-1, DEP-3 (H5) | S | Last before the outside audit, so the audit reads the final compiler |
+| 7 | Designs that build on step 3: private assignments and canaries that cannot be told apart; an on-chain proof of the rerun; availability challenges; the level-3 unwind after a stolen source key and a longer dispute window | R-M4-6, R-CANARY-1, R-CANARY-3, L29-R1, R-DRAW-3, L29-F7, M6-D7, R-DA-1, R-DA-3, L3-F3 (H2, H3, H6, H7) | L each | The largest part; each needs its own decision record and a fresh review |
+
+## What only the owner can decide or pay for
+
+| Item | What is needed |
+|---|---|
+| H5 | A budget and a firm for the outside audit of the contracts, the payment code and the canonical engine; it comes after steps 1 to 7 change the contracts |
+| H1 | Who signs in the multisig and who is the second signer; a hosted key service for the coordinator (paid) or not; who signs the deployment manifest; who stands in for the reviewer of the signed book |
+| H3 | The bonds, fees and the reward for reporting a miss, with the partners (also STOR-GAS-1: the gas a storage node needs per epoch); the open plan question on the rerun proof |
+| H2 | Only if the beacon is a paid service; a public beacon needs no sign-up |
+| The gate itself | docs/ops/upgrades.md "Mainnet gate": the legal review of data rights for each live source, no open high row, and the decision to leave the test networks |
+
+## State
+
+| Step | State |
+|---|---|
+| 1 | Next. Not started |
+| 2 to 7 | Not started |

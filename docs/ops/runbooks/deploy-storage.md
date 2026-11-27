@@ -166,6 +166,7 @@ that asks to leave is still on the list, and still asked, until the current epoc
 - **Step 7.** One transaction: under a minute.
 - **Step 9.** Three transactions and one block's wait per node: about a minute per node through
   the public endpoint. `install` waits up to 2 minutes per node for its health.
+- **Before step 11: the disk (THREATS STOR-DISK-1).** Every store on the server checks only its own limit. Compare the dataset's bytes times its 3 copies with the server's free disk (`ssh <host> df -h /`) and keep 6 GB free; the nodes' declared capacity is more than the disk holds beside the bulk store.
 - **Step 11.** `deal-catalog` reads the contract's logs from the deploy block, 200 blocks a call:
   90 calls for each hour since step 7. Do it on the same day.
 - **Step 12.** A deal made in epoch E is first checked in epoch E + 2. With 7,200-block epochs:

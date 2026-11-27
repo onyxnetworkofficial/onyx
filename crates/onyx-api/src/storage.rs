@@ -1035,6 +1035,20 @@ impl StorageChain {
         hexb(&r)
     }
 
+    /// The balance of `who` at the head, in wei (`eth_getBalance`). Not
+    /// counted in `rpc_errors`: a pass never depends on it.
+    pub async fn balance_of(&self, who: &[u8; 20]) -> Result<u128, String> {
+        let v = self
+            .rpc
+            .call(
+                "eth_getBalance",
+                json!([format!("0x{}", hex::encode(who)), "latest"]),
+            )
+            .await?;
+        let s = v.as_str().ok_or("not a quantity")?;
+        u128::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| e.to_string())
+    }
+
     /// The head block number.
     pub async fn block_number(&self) -> Result<u64, String> {
         qty(&self.rpc_call("eth_blockNumber", json!([])).await?)
@@ -2902,6 +2916,11 @@ pub struct StorageNode {
     excl_due: Mutex<Option<u64>>,
     /// Rotates the (deal, shard, node) that check asks about.
     excl_turn: AtomicUsize,
+    /// [`StorageNode::with_gas_reserve`]: 0 is off.
+    gas_reserve: u128,
+    /// The operator's balance in wei as the last pass read it (`None`: not
+    /// read yet, or the read failed).
+    gas: Mutex<Option<u128>>,
 }
 
 impl StorageNode {
@@ -2940,7 +2959,28 @@ impl StorageNode {
             every_secs: AtomicU64::new(0),
             excl_due: Mutex::new(None),
             excl_turn: AtomicUsize::new(0),
+            gas_reserve: 0,
+            gas: Mutex::new(None),
         }
+    }
+
+    /// Keep `wei` of the operator's gas for the node's own answers
+    /// (`ONYX_STORAGE_GAS_RESERVE_WEI`, THREATS STOR-GAS-1). While the
+    /// balance is below it the node sends only what guards its own bond: its
+    /// answers and its declines. It records no seed and settles no other
+    /// node's miss (any other node may do both), so a keeper with little gas
+    /// does not spend its last answers on them. `/v1/health` then says
+    /// `gasLow`. 0 turns the rule off.
+    pub fn with_gas_reserve(mut self, wei: u128) -> Self {
+        self.gas_reserve = wei;
+        self
+    }
+
+    /// Whether the last balance read was below the reserve (`None`: no
+    /// reserve is set, or the balance is not known).
+    fn gas_low(&self) -> Option<bool> {
+        let gas = self.gas.lock().ok().and_then(|g| *g)?;
+        (self.gas_reserve > 0).then_some(gas < self.gas_reserve)
     }
 
     /// Stamp ticks with `clock` (unix seconds; tests move it by hand); the
@@ -3129,6 +3169,13 @@ impl StorageNode {
             epoch: s.epoch,
             ..Default::default()
         };
+        // THREATS STOR-GAS-1: the operator's gas, read once a pass. A read
+        // that fails leaves it unknown and holds nothing back.
+        let gas = self.chain.balance_of(&self.tx.address()).await.ok();
+        if let Ok(mut g) = self.gas.lock() {
+            *g = gas;
+        }
+        let saving = self.gas_low() == Some(true);
         // The seed of this epoch (anyone may record it; the first wins). Only
         // when a deal is checked in this epoch: with none, a seed asks nobody
         // and its transaction only spends the node's gas (after the S16 run's
@@ -3139,7 +3186,7 @@ impl StorageNode {
             .deals
             .iter()
             .any(|d| d.info.start_epoch <= e && e < d.info.end_epoch);
-        if seed == Hash32::ZERO && checked {
+        if seed == Hash32::ZERO && checked && !saving {
             let start = self.chain.epoch_start(e).await?;
             if s.block > start && s.block <= start + onyx_storage::SEED_WINDOW {
                 if self.send(abi::record_seed(e)).await.is_ok() {
@@ -3154,7 +3201,7 @@ impl StorageNode {
                 rep.answered += self.answer_epoch(&s, e, &seed, &prev, &mut rep).await?;
             }
         }
-        if self.cfg.keeper {
+        if self.cfg.keeper && !saving {
             rep.settled += self.settle(&s).await?;
         }
         self.fetch_placed(&s, &mut rep).await;
@@ -3657,6 +3704,11 @@ impl StorageNode {
             "lastErrorClass": p.last_error_class,
             "everySecs": self.every_secs.load(Ordering::Relaxed),
             "logsReadThrough": self.chain.logs_read_through(),
+            // THREATS STOR-GAS-1: the operator's balance as the last pass read it
+            // (a decimal string of wei; null when unread) and whether it is under
+            // the reserve (null with no reserve set or an unread balance).
+            "gasWei": self.gas.lock().ok().and_then(|g| *g).map(|g| g.to_string()),
+            "gasLow": self.gas_low(),
             "removals": {
                 "mode": format!("{:?}", self.store.removals_mode()).to_lowercase(),
                 "kept": self.store.learned_count(),

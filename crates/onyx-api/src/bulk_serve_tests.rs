@@ -12071,3 +12071,190 @@ async fn the_listing_says_whether_a_publisher_has_its_limit() {
     );
     assert!(parse_list_query(Some("listed=Not%20An%20Id")).is_err());
 }
+
+/// A request body that never arrives: its upload holds a slot until the
+/// request is dropped.
+struct Stuck;
+
+impl http_body::Body for Stuck {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// `POST /v1/bulk/manifests` as a remote client the per-client limits count
+/// (what [`crate::client_limited`] sets), or as a caller on the host (`None`).
+fn upload_from(client: Option<&str>, body: Body) -> Request<Body> {
+    let mut r = Request::post("/v1/bulk/manifests").body(body).expect("ok");
+    if let Some(c) = client {
+        r.extensions_mut().insert(ClientKey(c.to_string()));
+        r.extensions_mut().insert(crate::Admitted { counted: true });
+    }
+    r
+}
+
+async fn status_code_of(r: Response) -> (StatusCode, Option<String>, Option<String>) {
+    let s = r.status();
+    let after = r
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let v: Value = serde_json::from_slice(&r.into_body().collect().await.expect("ok").to_bytes())
+        .unwrap_or(Value::Null);
+    (s, v["error"]["code"].as_str().map(str::to_string), after)
+}
+
+/// THREATS BULK-UP-1 (CL5-10, CL5-12): one address with slow bodies holds one
+/// upload slot, not both; when remote uploaders hold every slot, a caller on
+/// the host still uploads; a dropped upload gives its place back.
+#[tokio::test]
+async fn bulk_up_1_one_address_holds_one_upload_slot_and_the_host_keeps_one() {
+    let w = world();
+    let app = upload_routes(w.store.clone());
+    let free = |w: &World| w.store.uploads.available_permits();
+    let stuck = |client: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            app.oneshot(upload_from(Some(client), Body::new(Stuck)))
+                .await
+        })
+    };
+    let junk = |client: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            status_code_of(
+                app.oneshot(upload_from(client, Body::from("junk")))
+                    .await
+                    .expect("ok"),
+            )
+            .await
+        }
+    };
+    assert_eq!(MAX_UPLOADS_PER_CLIENT, 1);
+    let a = stuck("203.0.113.1");
+    while free(&w) != MAX_UPLOADS - 1 {
+        tokio::task::yield_now().await;
+    }
+    // The same address again: refused at once, and no second slot is taken.
+    let (s, c, after) = junk(Some("203.0.113.1")).await;
+    assert_eq!(
+        (s, c.as_deref(), after.as_deref()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some("1")
+        )
+    );
+    assert_eq!(free(&w), MAX_UPLOADS - 1);
+    // Another address still uploads (its junk body is read and refused).
+    let (s, c, _) = junk(Some("203.0.113.2")).await;
+    assert_eq!(
+        (s, c.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+    // Remote uploaders on every slot: a third address waits, the host does not.
+    let b = stuck("203.0.113.2");
+    while free(&w) != 0 {
+        tokio::task::yield_now().await;
+    }
+    let (s, c, _) = junk(Some("203.0.113.3")).await;
+    assert_eq!(
+        (s, c.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("overloaded"))
+    );
+    let (s, c, _) = junk(None).await;
+    assert_eq!(
+        (s, c.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("bad_request")),
+        "the host's own slot"
+    );
+    assert_eq!(w.store.local_uploads.available_permits(), LOCAL_UPLOADS);
+    // A dropped upload gives the slot and the address's place back.
+    a.abort();
+    let _ = a.await;
+    while free(&w) != 1 {
+        tokio::task::yield_now().await;
+    }
+    let (s, _, _) = junk(Some("203.0.113.1")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    b.abort();
+    let _ = b.await;
+    while free(&w) != MAX_UPLOADS {
+        tokio::task::yield_now().await;
+    }
+    assert!(w.store.upload_holders.lock().expect("ok").is_empty());
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// THREATS BULK-UP-1 (CL5-12): an address whose uploads are refused (here a
+/// signed manifest the book does not hold, the cheapest way to make the node
+/// read the chain) gets [`UPLOAD_REFUSALS_PER_MINUTE`] of them a minute; the
+/// next is answered 429 with no chain read. Other addresses, the host and
+/// the next minute are not touched, and an accepted upload costs nothing.
+#[tokio::test]
+async fn bulk_up_1_refused_uploads_are_capped_per_address_before_any_chain_read() {
+    let w = world();
+    let app = upload_routes(w.store.clone());
+    let files = shard_files(0..30, 10);
+    let m = manifest(&files, None, T0);
+    let body = json!({"manifest": hex0x(&m.to_bytes()), "report": hex0x(&borsh::to_vec(&sign(&m)).expect("ok"))})
+        .to_string();
+    let post = |client: Option<&'static str>| {
+        let (app, body) = (app.clone(), body.clone());
+        async move {
+            status_code_of(
+                app.oneshot(upload_from(client, Body::from(body)))
+                    .await
+                    .expect("ok"),
+            )
+            .await
+        }
+    };
+    let reads = |w: &World| w.node.0.lock().expect("ok").reads;
+    for _ in 0..UPLOAD_REFUSALS_PER_MINUTE {
+        let (s, c, _) = post(Some("203.0.113.1")).await;
+        assert_eq!(
+            (s, c.as_deref()),
+            (StatusCode::CONFLICT, Some("bulk_not_anchored"))
+        );
+    }
+    let before = reads(&w);
+    assert!(before > 0, "each refusal read the chain");
+    let (s, c, after) = post(Some("203.0.113.1")).await;
+    assert_eq!(
+        (s, c.as_deref(), after.as_deref()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some("60")
+        )
+    );
+    assert_eq!(reads(&w), before, "no chain read past the cap");
+    assert_eq!(w.store.uploads.available_permits(), MAX_UPLOADS);
+    // Another address and the host are not capped by it.
+    let (s, _, _) = post(Some("203.0.113.2")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    for _ in 0..=UPLOAD_REFUSALS_PER_MINUTE {
+        let (s, _, _) = post(None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "the host is not counted");
+    }
+    // The next minute the address asks again; once the book holds the
+    // report its upload is taken, and taken uploads are never counted.
+    w.clock.fetch_add(60, Ordering::Relaxed);
+    let (s, _, _) = post(Some("203.0.113.1")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    w.node.anchor(&sign(&m));
+    w.clock.fetch_add(60, Ordering::Relaxed);
+    for _ in 0..=UPLOAD_REFUSALS_PER_MINUTE {
+        let (s, c, _) = post(Some("203.0.113.1")).await;
+        assert!(s.is_success(), "{s} {c:?}");
+    }
+    let _ = std::fs::remove_dir_all(&w.dir);
+}

@@ -248,6 +248,19 @@ first; `from` and `to` are keys, or UTC dates for a key column named as a day or
 `GET /v1/bulk/{publisher}/{dataset}/successor`, `rows?root=`: docs/api/openapi.json and
 docs/spec/delivery.md "Bulk datasets".
 
+Upload limits (THREATS BULK-UP-1): the node handles two uploads at once (`503 overloaded` to the
+rest). One client address holds one of the two slots (`429 rate_limited`, `retry-after: 1`, to a
+second upload while the first runs), so one address with slow bodies cannot hold both. An address
+whose uploads are refused (a body that is no manifest, catalog or shard, a bad signature, a
+report the book does not hold at the finalized block, an upload that ran into its deadline) gets
+12 refusals a minute; the next upload answers `429 rate_limited` with `retry-after: 60` before its
+body is read, a slot is taken or the chain is read. A publisher that waits for its anchor to be
+final asks about 4 times a minute; an upload that is taken costs nothing. An IPv6 /64 counts as
+one address, and its /56 and /48 share wider budgets. A caller on the node's own host (through
+no proxy, or through the trusted proxy with no forwarded address) is not counted and has one more
+slot of its own, so the operator can always publish from the host. Not covered: several addresses
+that each hold a slot still make the other remote uploaders wait.
+
 ### Tools
 `onyx-publish keygen | address | keys-doc | synth | build [--prev DIR [--widen]] | schema-fit --prev DIR
 --input FILE --out new.json | sign | anchor | upload | catalog-build | catalog-sign | catalog-anchor |

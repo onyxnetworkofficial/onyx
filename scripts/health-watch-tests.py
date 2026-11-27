@@ -58,6 +58,8 @@ def healthy_node():
         "indexer": {"nextBlock": 1001, "finalizedHead": 1000, "conflicts": 0, "candidatesDropped": 0,
                     "candidatesEvicted": 0, "stateWriteErrors": 0, "failing": False},
         "level3": healthy_level3(),
+        # crates/onyx-api/src/submit.rs fn health_json (THREATS INTAKE-OBS-1).
+        "intake": {"recorded": 12, "maxRecorded": 10000, "today": 2, "perDay": 500},
     }
 
 
@@ -312,7 +314,8 @@ class AllGreen(Base):
                       "node.intents.unknown_outcomes", "node.receipts_dropped", "node.clock_skew",
                       "node.reporter.stuck", "node.reporter.last_error", "node.level3", "node.level3.stopped",
                       "node.level3.breaker", "node.level3.pending_for", "node.level3.pending",
-                      "node.level3.refused_new", "node.level3.retrying", "rpc.up", "rpc.chain", "rpc.head_age",
+                      "node.level3.refused_new", "node.level3.retrying", "node.intake", "node.intake.cap",
+                      "node.intake.day", "rpc.up", "rpc.chain", "rpc.head_age",
                       "rpc.finalized_lag", "balances.deployer_eth", "balances.operator_eth", "balances.publisher_eth",
                       "balances.revenue", "site.up",
                       "site.public", *[c for c, _ in hw.WRITE_ERRORS]]:
@@ -712,6 +715,20 @@ class StorageLoop(Base):
         code, st, by = self.status("storage.answers")
         self.assertEqual(st, "warn")
         self.assertIn("2 challenge(s) unanswerable", by["storage.answers"]["detail"])
+
+    def test_a_node_under_its_gas_reserve_alerts_at_once(self):
+        # THREATS STOR-GAS-1: the node says gasLow; an older node has no such field.
+        self.fake.storage_health = {"s1": storage_health(), "s2": storage_health(gasWei="900", gasLow=False)}
+        self.assertEqual(self.status("storage.gas")[1], "ok")
+        self.fake.storage_health["s2"] = storage_health(gasWei="40", gasLow=True)
+        r = self.assert_alert("storage.gas")
+        self.assertIn("#2 ", r["detail"])
+        self.assertIn("40 wei", r["detail"])
+        self.assertNotIn("#1 ", r["detail"])
+        for bad in ({"gasLow": "yes"}, {"gasWei": 40}, {"gasWei": "4e1"}):
+            self.fresh()
+            self.fake.storage_health["s2"] = storage_health(**bad)
+            self.assert_alert("storage.tick_age")
 
     def test_a_node_without_a_storage_object_is_checked_by_the_200_alone(self):
         self.fake.storage_health = {"s1": {"status": "ok"}, "s2": {"status": "ok", "storage": None}}
@@ -1769,6 +1786,60 @@ class Docs(Base):
         for word in ("rewardPool()", "coordinatorBond()", "receiptsPending"):
             self.assertIn(word, checklist)
         self.assertIn("not watched", checklist)
+
+
+class Intake(Base):
+    """THREATS INTAKE-OBS-1: the proposal intake's journal and its budget of the day on
+    /v1/health. Both alert before they are full; an intake that is off, or a node from before
+    the field, is a skip and never a page; a malformed object always alerts."""
+
+    def test_the_journal_near_its_cap_edge(self):
+        lim = self.cfg["node"]["intake_recorded_max_pct"]
+        self.edge("node.intake.cap", lambda v: self.fake.health["intake"].update(recorded=v * 100, maxRecorded=10000), lim)
+        line = self.assert_alert("node.intake.cap")
+        self.assertIn("of 10000", line["detail"])
+
+    def test_the_days_budget_near_its_end_edge(self):
+        lim = self.cfg["node"]["intake_day_max_pct"]
+        self.edge("node.intake.day", lambda v: self.fake.health["intake"].update(today=v * 5, perDay=500), lim)
+        # One unit under the next percent is still that percent: 399 of 500 is 79.
+        self.fresh()
+        self.fake.health["intake"].update(today=399, perDay=500)
+        self.assert_ok("node.intake.day")
+
+    def test_off_or_an_older_node_is_a_skip(self):
+        for setter in (lambda h: h.__setitem__("intake", None), lambda h: h.pop("intake")):
+            self.fresh()
+            self.fake.health = healthy_node()
+            setter(self.fake.health)
+            code, by = self.run_watch()
+            self.assertEqual((by["node.intake"]["status"], code), ("skip", 0))
+            for c in ("node.intake.cap", "node.intake.day"):
+                self.assertNotIn(c, by)
+
+    def test_malformed_intake_always_alerts(self):
+        cases = [
+            ("node.intake", lambda h: h.__setitem__("intake", [])),
+            ("node.intake.cap", lambda h: h["intake"].pop("recorded")),
+            ("node.intake.cap", lambda h: h["intake"].__setitem__("maxRecorded", 0)),
+            ("node.intake.cap", lambda h: h["intake"].__setitem__("recorded", -1)),
+            ("node.intake.day", lambda h: h["intake"].__setitem__("today", "2")),
+            ("node.intake.day", lambda h: h["intake"].__setitem__("perDay", 0)),
+        ]
+        for check, setter in cases:
+            with self.subTest(check=check):
+                self.fresh()
+                self.fake.health = healthy_node()
+                setter(self.fake.health)
+                self.assert_alert(check)
+
+    def test_the_field_names_are_the_nodes(self):
+        src = (ROOT / "crates/onyx-api/src/submit.rs").read_text()
+        body = src.split("pub fn health_json(&self) -> serde_json::Value {")[1].split("\n    }")[0]
+        for key in ("recorded", "maxRecorded", "today", "perDay"):
+            self.assertIn(f'"{key}":', body)
+        self.assertIn('"intake": state.intake.as_ref().map(|s| s.health_json()),',
+                      (ROOT / "crates/onyx-api/src/lib.rs").read_text())
 
 
 if __name__ == "__main__":
