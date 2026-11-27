@@ -34,6 +34,11 @@ contract RevLedger is IOnyxLedgerView {
         s[id][shard].rv.push(OnyxLedger.Reveal({miner: m, root: r, binding: bytes32(0)}));
     }
 
+    function commitOf(uint64, bytes32, address) external pure returns (OnyxLedger.Commit memory c) {
+        c.exists = true;
+        c.revealed = true;
+    }
+
     function addMember(uint64 id, address v, uint16 a) external {
         members[id].push(v);
         agrees[id][v] = a;

@@ -26,7 +26,7 @@ reached by `delegatecall` from `OnyxSettlement`'s fallback at the same address. 
 - Verdicts: `commitVerdict(id, shard, miner, verdictCommit)` (sender = validator, must be a
   snapshot member assigned by the seed), `revealVerdict(id, shard, miner, kind, root, salt)`
   (kind = Rust Borsh tag: 0 Agree, 1 Disagree, 2 Abstain, 3 NoValidRoot).
-- Canaries: `openCanaries(id, Canary[] sorted, salt)`, `missCanaryDeadline(id)`.
+- Canaries: `openCanaries(id, Canary[] sorted, salt, sigs)` (one signature for each entry, by the canary address itself over `canaryEntryDigest(id, shard)`, THREATS L9S-2), `missCanaryDeadline(id)`. A round holds one `canarySlash` of the coordinator bond until its list is opened, slashed or the round is voided (`canaryRoundsOpen`, L9S-6).
 - Settlement: `finalizeShard(id, shard)`, `voidShard(id, shard)`,
   `refundVoidedShard(id, shard)` (after a missed beacon; one shard per call), `reclaimBudget(id)`.
 - Extension (same address, ADR-0024): `isFinal(id, shard)`, `roundConfig`, `shardState`,

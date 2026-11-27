@@ -84,6 +84,10 @@ pub const MAX_APPEALS: u32 = 4;
 /// judging inside the 15M-gas budget at 128 validators (M6-L2-F2).
 pub const MAX_PANEL: u32 = 63;
 
+/// The smallest panel a valid config draws (THREATS L9S-5; `OnyxRound.MIN_PANEL`): one drawn
+/// validator decides alone and cannot be outvoted.
+pub const MIN_PANEL: u32 = 3;
+
 /// L29-F4: a validator can sit on a panel when its bond, less what is
 /// already taken or at risk (`taken`), still covers `panel_slash`. The
 /// contract's `OnyxRound.canSit`.
@@ -122,7 +126,18 @@ pub struct DisputeConfig {
 }
 
 impl DisputeConfig {
-    /// Odd, non-empty panel; non-zero windows, bond and slash; a lazy member
+    /// Whether one wrong-verdict slash of `validator_slash` covers the fees of
+    /// the first panel that reruns a shard (THREATS L24-F6; the contract's
+    /// `OnyxRound.roundConfigValid` refuses a round where it does not), so a
+    /// false Disagree is never paid for by the round's budget.
+    pub fn rerun_covered_by(&self, validator_slash: u128) -> bool {
+        u128::from(self.panel_size)
+            .checked_mul(self.panel_fee)
+            .is_some_and(|fees| validator_slash >= fees)
+    }
+
+    /// Odd panel of at least [`MIN_PANEL`] members (THREATS L9S-5: one drawn
+    /// validator must never decide a challenge alone); non-zero windows, bond and slash; a lazy member
     /// must not profit (`LAZY_PANEL_RATIO`); bounded appeals; and the
     /// smallest challenge bond funds a panel's fees with room to spare,
     /// `min_challenge_bond >= panel_fee * (panel_size + 1)`. With appeal bonds
@@ -132,7 +147,8 @@ impl DisputeConfig {
     /// window ends (L33-N6). The last appeal's panel has at most
     /// [`MAX_PANEL`] members (M6-L2-F2).
     pub fn is_valid(&self) -> bool {
-        self.panel_size % 2 == 1
+        self.panel_size >= MIN_PANEL
+            && self.panel_size % 2 == 1
             && self
                 .panel_commit_window
                 .checked_add(self.panel_reveal_window)
@@ -1653,6 +1669,30 @@ mod tests {
         assert!(draw_panel(&seed, &id, 0, &beacon, &four, 5).is_empty());
         assert_eq!(draw_panel(&seed, &id, 0, &beacon, &four, 3).len(), 3);
         assert!(draw_panel(&seed, &id, 0, &beacon, &BTreeSet::new(), 5).is_empty());
+    }
+
+    #[test]
+    fn l24_f6_one_verdict_slash_covers_the_rerun_panel() {
+        let d = DisputeConfig {
+            challenge_window: 151,
+            min_challenge_bond: 1_000,
+            panel_size: 3,
+            panel_commit_window: 50,
+            panel_reveal_window: 50,
+            appeal_window: 50,
+            max_appeals: 1,
+            panel_fee: 50,
+            panel_slash: 500,
+        };
+        assert!(d.is_valid());
+        assert!(d.rerun_covered_by(150));
+        assert!(!d.rerun_covered_by(149));
+        // A product past u128 is never covered.
+        let huge = DisputeConfig {
+            panel_fee: u128::MAX,
+            ..d
+        };
+        assert!(!huge.rerun_covered_by(u128::MAX));
     }
 
     #[test]

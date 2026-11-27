@@ -293,6 +293,20 @@ contract SettlementHandler is Test {
         });
     }
 
+    /// Each listed canary's own signature on its entry (THREATS L9S-2).
+    function _canarySigs(RoundRec storage r, OnyxRound.Canary[] memory l)
+        internal
+        view
+        returns (bytes[] memory sigs)
+    {
+        sigs = new bytes[](l.length);
+        for (uint256 i = 0; i < l.length; i++) {
+            (uint8 v, bytes32 rr, bytes32 ss) =
+                vm.sign(r.canaryKey, sx.canaryEntryDigest(r.id, l[i].shard));
+            sigs[i] = abi.encodePacked(rr, ss, v);
+        }
+    }
+
     function _canaryList(RoundRec storage r) internal view returns (OnyxRound.Canary[] memory l) {
         if (!r.canary) return new OnyxRound.Canary[](0);
         l = new OnyxRound.Canary[](1);
@@ -598,7 +612,7 @@ contract SettlementHandler is Test {
         if (rounds.length == 0) return;
         RoundRec storage r = _round(rSeed);
         OnyxRound.Canary[] memory l = _canaryList(r);
-        try sx.openCanaries(r.id, l, CANARY_SALT) {
+        try sx.openCanaries(r.id, l, CANARY_SALT, _canarySigs(r, l)) {
             ok["openCanaries"]++;
         } catch {}
     }
@@ -1402,7 +1416,7 @@ contract SettlementHandler is Test {
             OnyxRound.Canary[] memory l = _canaryList(r);
             uint64 id = r.id;
             vm.prank(a);
-            try sx.openCanaries(id, l, CANARY_SALT) {
+            try sx.openCanaries(id, l, CANARY_SALT, _canarySigs(r, l)) {
                 success = true;
             } catch {}
         } else if (w == 2) {

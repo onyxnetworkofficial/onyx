@@ -56,7 +56,7 @@ parts listed under "Handed to M6". Proof-ladder levels other than "recomputed" a
    silent members are slashed only on a panel where someone revealed the majority root (L33-N4).
    Nothing is minted (`paid_out <= forfeited`). Ledger entries are only ever appended.
 6. Config (`DisputeConfig`) is part of the round config and its tag: fixed when the round opens.
-   `panel_slash >= 9 x panel_fee`, `min_challenge_bond >= panel_fee x (panel_size + 1)`, windows
+   `panel_size >= 3` (`MIN_PANEL`, THREATS L9S-5), `panel_slash >= 9 x panel_fee`, `min_challenge_bond >= panel_fee x (panel_size + 1)`, windows
    and bonds non-zero, `max_appeals <= 4`, the last appeal's panel `(panel_size + 1) x
    2^max_appeals - 1 <= 63` (`MAX_PANEL`, M6-L2-F2), and `challenge_window > panel_commit_window
    + panel_reveal_window + appeal_window` (L33-N6). The Solidity round tag carries the same fields

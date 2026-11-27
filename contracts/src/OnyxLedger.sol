@@ -249,6 +249,10 @@ abstract contract OnyxLedger {
     uint256 public rewardPool;
     uint128 public coordinatorBond;
     uint64 public coordinatorLockedUntil;
+    /// Rounds whose canary list is still owed: opened, not voided, canaries neither opened nor
+    /// slashed yet. A new round needs a bond of one `canarySlash` for each of them and itself
+    /// (THREATS L9S-6), so a missed canary deadline always has a bond to take.
+    uint32 public canaryRoundsOpen;
 
     mapping(address => Validator) public validators;
     /// Active members in no particular order (swap-and-pop); `activeSet` sorts a copy.
@@ -479,15 +483,23 @@ abstract contract OnyxLedger {
         emit ShardVoided(id, shard);
     }
 
+    /// The round owes no canary list any more (opened, slashed or voided): counted once.
+    function _canariesDone(Round storage r) internal {
+        if (r.canariesResolved) return;
+        r.canariesResolved = true;
+        if (canaryRoundsOpen != 0) canaryRoundsOpen--;
+    }
+
     function _voidRound(uint64 id, Round storage r) internal {
         r.voided = true;
+        _canariesDone(r);
         rewardPool += r.budget;
         r.budget = 0;
         emit RoundVoided(id);
     }
 
     function _missCanaries(uint64 id, Round storage r) internal {
-        r.canariesResolved = true;
+        _canariesDone(r);
         uint128 take = canarySlash < coordinatorBond ? canarySlash : coordinatorBond;
         coordinatorBond -= take;
         burned += take;

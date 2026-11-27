@@ -64,6 +64,9 @@ library OnyxRound {
     /// Rust `dispute::MAX_PANEL`: the largest panel a valid config can draw, so a draw and its
     /// judging stay inside the 15M-gas budget at 128 validators (M6-L2-F2).
     uint32 internal constant MAX_PANEL = 63;
+    /// Rust `dispute::MIN_PANEL` (THREATS L9S-5): a panel of one decides alone and cannot be
+    /// outvoted, so the smallest valid panel is 3.
+    uint32 internal constant MIN_PANEL = 3;
     /// Blocks kept at the end of the dispute tail for `settleCase` batches: a rerun deadline
     /// never passes `lockEnd - SETTLE_MARGIN`, so a decided case can be judged while stakes
     /// are still locked (M6-L2-F4).
@@ -86,7 +89,8 @@ library OnyxRound {
     /// that each leave `MIN_VERDICT_WINDOW` for verdicts (M6-L44-F3); deterrence for miners
     /// (bond at the sampling rate) and validators (slash at the canary density), as Rust's
     /// `Round::open` and `validators_deterred` (M6-F3); dispute settings as Rust's
-    /// `DisputeConfig::is_valid` (M5-L46-F3); a dispute tail of at most `MAX_DISPUTE_TAIL`.
+    /// `DisputeConfig::is_valid` (M5-L46-F3); a dispute tail of at most `MAX_DISPUTE_TAIL`; a
+    /// wrong-verdict slash of at least the first panel's fees (L24-F6).
     function roundConfigValid(RoundConfig calldata c, uint256 nowBlock)
         external
         pure
@@ -106,17 +110,20 @@ library OnyxRound {
             && uint256(c.minBond) * v.ratePpm >= uint256(v.minerReward) * ppm && v.missedSlash > 0
             && v.validatorSlash >= v.missedSlash && v.minCanaryPpm > 0 && v.minCanaryPpm <= ppm
             && uint256(v.validatorSlash) * v.minCanaryPpm >= uint256(v.validatorFee) * ppm
-            && disputeConfigValid(c.dispute) && disputeTail(c.dispute) <= MAX_DISPUTE_TAIL;
+            && disputeConfigValid(c.dispute) && disputeTail(c.dispute) <= MAX_DISPUTE_TAIL
+            // THREATS L24-F6: one wrong-verdict slash covers the fees of the panel that
+            // reruns the shard, so a false Disagree is never paid for by the round's budget.
+            && uint256(v.validatorSlash) >= uint256(c.dispute.panelSize) * c.dispute.panelFee;
     }
 
-    /// Rust `DisputeConfig::is_valid` (M5-L46-F3): odd panel; non-zero panel windows, bond and
+    /// Rust `DisputeConfig::is_valid` (M5-L46-F3): odd panel of at least `MIN_PANEL` (L9S-5); non-zero panel windows, bond and
     /// slash; the challenge window outlasts one full panel; a lazy member cannot profit; the
     /// smallest bond funds the first panel with room to spare; bounded appeals; the last
     /// appeal's panel at most `MAX_PANEL` (M6-L2-F2). Sums and products are in uint256, so
     /// they cannot wrap where Rust's checked arithmetic fails.
     function disputeConfigValid(DisputeConfig calldata d) internal pure returns (bool) {
-        return d.panelSize % 2 == 1 && d.panelCommitWindow > 0 && d.panelRevealWindow > 0
-            && d.appealWindow > 0
+        return d.panelSize >= MIN_PANEL && d.panelSize % 2 == 1 && d.panelCommitWindow > 0
+            && d.panelRevealWindow > 0 && d.appealWindow > 0
             && uint256(d.panelCommitWindow) + d.panelRevealWindow + d.appealWindow
                 < d.challengeWindow && d.minChallengeBond > 0 && d.panelSlash > 0
             && uint256(d.panelFee) * LAZY_PANEL_RATIO <= d.panelSlash

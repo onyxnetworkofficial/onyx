@@ -285,6 +285,21 @@ pub struct Canary {
     pub root: Hash32,
 }
 
+/// The bytes a canary address signs (EIP-191) to be listed when the canary
+/// list is opened on chain (THREATS L9S-2; `OnyxSettlementExt.canaryEntryDigest`
+/// hashes the same bytes): `"onyx-canary-v1" || ledger id || round (8 bytes,
+/// big-endian) || shard`. Only a key the coordinator holds can sign it, so a
+/// newcomer's honest reveal cannot be listed as a canary. The ledger id
+/// binds chain and contract.
+pub fn canary_entry_message(ledger_id: &Hash32, round: u64, shard: &Hash32) -> Vec<u8> {
+    let mut m = Vec::with_capacity(14 + 32 + 8 + 32);
+    m.extend_from_slice(b"onyx-canary-v1");
+    m.extend_from_slice(&ledger_id.0);
+    m.extend_from_slice(&round.to_be_bytes());
+    m.extend_from_slice(&shard.0);
+    m
+}
+
 /// Commitment to a canary list, posted before the round opens. `None` unless
 /// the list is strictly ascending with one entry per (shard, miner) (L22-F3).
 pub fn canary_commit(canaries: &[Canary], salt: &Hash32) -> Option<Hash32> {

@@ -8,6 +8,7 @@ import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxDisputes} from "../src/OnyxDisputes.sol";
 import {OnyxLedger, IERC20Min} from "../src/OnyxLedger.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
+import {OnyxSig} from "../src/OnyxSig.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 
@@ -216,7 +217,22 @@ contract OnyxBudgetShortTest is OnyxDisputesTest {
             _revealVR(vals[i], mc, OnyxRound.DISAGREE, fields.root);
         }
         vm.roll(base + 400);
-        sx().openCanaries(ID, list, CANARY_SALT);
+        // THREATS L9S-2: each entry carries the canary address's own signature. One signed
+        // by another key (a coordinator listing a reveal it does not control), or none, is
+        // refused; the canary's own opens the list.
+        bytes[] memory sigs = new bytes[](1);
+        vm.expectRevert(OnyxLedger.CanaryMismatch.selector);
+        sx().openCanaries(ID, list, CANARY_SALT, sigs);
+        vm.expectRevert(OnyxLedger.CanaryMismatch.selector);
+        sx().openCanaries(ID, list, CANARY_SALT, new bytes[](0));
+        bytes32 digest = sx().canaryEntryDigest(ID, shard);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xBAD, digest);
+        sigs[0] = abi.encodePacked(r, s, v);
+        vm.expectRevert(OnyxLedger.CanaryMismatch.selector);
+        sx().openCanaries(ID, list, CANARY_SALT, sigs);
+        (v, r, s) = vm.sign(mkc, digest);
+        sigs[0] = abi.encodePacked(r, s, v);
+        sx().openCanaries(ID, list, CANARY_SALT, sigs);
         st.finalizeShard(ID, shard);
         assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Pending));
         bytes32 id = dsp.openRerun(ID, shard);
@@ -409,5 +425,23 @@ contract OnyxShardReservationTest is OnyxSettlementFixture {
         assertEq(s2.balanceOf(honest), allot, "shard B's payees untouched by shard A");
         assertEq(_x().owedOf(honest), 0);
         assertEq(_x().roundBudget(ID), 0);
+    }
+
+    /// THREATS L9S-2: the signed bytes are Rust's `validate::canary_entry_message` (the same
+    /// fixed inputs and digest as its test), and the contract's digest is that formula with its
+    /// own ledger id.
+    function test_L9S2_CanaryEntryDigestMatchesRust() public view {
+        bytes32 ledger =
+            bytes32(uint256(0x1111111111111111111111111111111111111111111111111111111111111111));
+        bytes32 sh =
+            bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222));
+        assertEq(
+            OnyxSig.eip191Digest(abi.encodePacked("onyx-canary-v1", ledger, uint64(7), sh)),
+            0xa2d50f744a8c1551322390aef99bfc5a1cdc17f6403a68cae205edf62c853bd9
+        );
+        assertEq(
+            sx().canaryEntryDigest(7, sh),
+            OnyxSig.eip191Digest(abi.encodePacked("onyx-canary-v1", st.ledgerId(), uint64(7), sh))
+        );
     }
 }

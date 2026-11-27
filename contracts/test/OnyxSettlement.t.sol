@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.24;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, stdStorage, StdStorage} from "forge-std/Test.sol";
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxSettlement, IERC20Min} from "../src/OnyxSettlement.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
@@ -14,6 +14,8 @@ import {MockUSDC, ReentrantToken, IWithdraw} from "./mocks/MockUSDC.sol";
 
 /// Setup and helpers shared by the settlement and dispute suites.
 abstract contract OnyxSettlementFixture is Test {
+    using stdStorage for StdStorage;
+
     MockUSDC internal usdc;
     OnyxSettlement internal st;
     OnyxDisputes internal dsp;
@@ -313,11 +315,13 @@ abstract contract OnyxSettlementFixture is Test {
     function _openNoCanaries() internal {
         vm.roll(base + 400);
         OnyxRound.Canary[] memory none = new OnyxRound.Canary[](0);
-        sx().openCanaries(ID, none, CANARY_SALT);
+        sx().openCanaries(ID, none, CANARY_SALT, new bytes[](0));
     }
 }
 
 contract OnyxSettlementTest is OnyxSettlementFixture {
+    using stdStorage for StdStorage;
+
     // ------------------------------------------------------------------ happy path
 
     function test_UnanimousShardFinalizesAndPays() public {
@@ -585,6 +589,34 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
         assertEq(st.balanceOf(vals[0]), 10);
     }
 
+    /// THREATS L9S-4: a round member whose stake fell below one `validatorSlash` (slashes in
+    /// other rounds) cannot commit a verdict; with the stake back it can.
+    function test_L9S4_AVerdictNeedsAStakeOfOneSlash() public {
+        _toVerdicts();
+        bytes32 h = OnyxRound.verdictCommitHash(
+            st.seedOf(ID), vals[0], shard, m1, 0, bytes32(0), _vsalt(vals[0], m1)
+        );
+        stdstore.enable_packed_slots()
+            .target(address(st))
+            .sig("validators(address)")
+            .with_key(vals[0])
+            .depth(0)
+            .checked_write(uint256(1_999));
+        (uint128 low,,,) = st.validators(vals[0]);
+        assertEq(low, 1_999);
+        vm.expectRevert(OnyxLedger.BondTooLow.selector);
+        vm.prank(vals[0]);
+        st.commitVerdict(ID, shard, m1, h);
+        stdstore.enable_packed_slots()
+            .target(address(st))
+            .sig("validators(address)")
+            .with_key(vals[0])
+            .depth(0)
+            .checked_write(uint256(2_000));
+        vm.prank(vals[0]);
+        st.commitVerdict(ID, shard, m1, h);
+    }
+
     function test_UnrevealedVerdictIsSlashedOnceNotAlsoAsMissed() public {
         _toVerdicts();
         _vote(OnyxRound.AGREE, bytes32(0), false);
@@ -621,13 +653,46 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
         assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Finalized));
     }
 
+    /// THREATS L9S-6: every round that still owes its canary list holds one `canarySlash` of
+    /// the coordinator bond. With a bond of 2,000 and a slash of 500, four rounds open and the
+    /// fifth is refused; a round that is voided (or slashed, or opens its list) frees its place.
+    function test_L9S6_EachOpenRoundNeedsACanarySlashOfBond() public {
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        bytes32[] memory ids = new bytes32[](1);
+        OnyxRound.RoundConfig memory c = _cfg();
+        for (uint64 i = 1; i <= 4; i++) {
+            inits[0].paramsHash = keccak256(abi.encode("params", i));
+            ids[0] =
+                OnyxCommit.shardId(inits[0].fieldsHash, inits[0].paramsHash, inits[0].registryRoot);
+            st.openRound(ID + i, c, ids, inits);
+        }
+        assertEq(st.canaryRoundsOpen(), 4);
+        inits[0].paramsHash = keccak256("params of a fifth");
+        ids[0] = OnyxCommit.shardId(inits[0].fieldsHash, inits[0].paramsHash, inits[0].registryRoot);
+        vm.expectRevert(OnyxLedger.BondTooLow.selector);
+        st.openRound(ID + 5, c, ids, inits);
+        // No seed was drawn and the beacon lapsed: the round is voided, nobody is slashed,
+        // and it owes no canary list any more.
+        vm.roll(base + 500);
+        sx().missCanaryDeadline(ID + 1);
+        assertEq(st.canaryRoundsOpen(), 3);
+        assertEq(st.coordinatorBond(), 2_000);
+        // Voiding it again by another path does not count twice.
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        sx().missCanaryDeadline(ID + 1);
+        assertEq(st.canaryRoundsOpen(), 3);
+    }
+
     function test_CanaryListMustMatchItsCommitment() public {
         _toVerdicts();
         vm.roll(base + 400);
         OnyxRound.Canary[] memory list = new OnyxRound.Canary[](1);
         list[0] = OnyxRound.Canary({shard: shard, miner: m1, root: fields.root});
         vm.expectRevert(OnyxLedger.CanaryMismatch.selector);
-        sx().openCanaries(ID, list, CANARY_SALT);
+        sx().openCanaries(ID, list, CANARY_SALT, new bytes[](1));
     }
 
     // ------------------------------------------------------------------ registry
@@ -693,6 +758,25 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
             OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
         );
         vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+    }
+
+    /// THREATS L24-F6: a round opens only when one wrong-verdict slash covers the fees of the
+    /// panel that reruns the shard (`validatorSlash >= panelSize x panelFee`).
+    function test_L24F6_TheVerdictSlashCoversTheRerunPanel() public {
+        OnyxRound.RoundConfig memory c = _cfg();
+        c.dispute.panelFee = 50;
+        c.validation.validatorFee = 1;
+        c.validation.validatorSlash = 149; // 3 x 50 = 150
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = shard;
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        c.validation.validatorSlash = 150;
         st.openRound(ID, c, ids, inits);
     }
 

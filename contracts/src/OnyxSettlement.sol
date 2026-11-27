@@ -183,7 +183,13 @@ contract OnyxSettlement is OnyxLedger {
         if (r.exists) revert RoundExists();
         if (IDisputesBinding(disputes).settlement() != address(this)) revert NotDisputes();
         _checkConfig(cfg);
-        if (coordinatorBond < minCoordinatorBond) revert BondTooLow();
+        // THREATS L9S-6: one `canarySlash` of bond for every round that still owes its canary
+        // list, this one included, so each missed deadline has a bond to take.
+        if (
+            coordinatorBond < minCoordinatorBond
+                || coordinatorBond < uint256(canarySlash) * (uint256(canaryRoundsOpen) + 1)
+        ) revert BondTooLow();
+        canaryRoundsOpen++;
         if (shardIds.length == 0 || shardIds.length > MAX_SHARDS) revert BadShards();
         if (shardIds.length != inits.length) revert BadShards();
 
@@ -351,7 +357,8 @@ contract OnyxSettlement is OnyxLedger {
     }
 
     /// @notice Commit a verdict on (shard, miner). Only members of the round's snapshot who are
-    /// assigned by the seed; the sender is the validator.
+    /// assigned by the seed and still hold a stake of at least one `validatorSlash` (L9S-4);
+    /// the sender is the validator.
     function commitVerdict(uint64 id, bytes32 shard, address miner, bytes32 verdictCommit)
         external
     {
@@ -362,6 +369,9 @@ contract OnyxSettlement is OnyxLedger {
         }
         _shard(id, shard);
         if (!isRoundMember[id][msg.sender]) revert NotMember();
+        // THREATS L9S-4: a member whose stake no longer covers one wrong-verdict slash cannot
+        // vote: past that point a blind Agree would cost nothing and still earn the fee.
+        if (validators[msg.sender].stake < r.cfg.validation.validatorSlash) revert BondTooLow();
         if (!commits[id][shard][miner].revealed) revert NoCommit();
         if (!OnyxRound.assigned(r.seed, msg.sender, shard, miner, r.cfg.validation.ratePpm)) {
             revert NotAssigned();

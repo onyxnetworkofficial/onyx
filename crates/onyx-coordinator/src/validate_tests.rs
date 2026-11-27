@@ -156,6 +156,22 @@ fn deterrence_condition() {
 }
 
 #[test]
+fn l9s_2_the_canary_entry_message_is_the_contracts() {
+    // The same fixed inputs and digest as `OnyxBudgetShort.t.sol::test_L9S2_CanaryEntryDigestMatchesRust`.
+    let m = canary_entry_message(&Hash32([0x11; 32]), 7, &Hash32([0x22; 32]));
+    assert_eq!(m.len(), 86);
+    assert_eq!(
+        onyx_labels::attest::eip191_digest(&m).to_string(),
+        "0xa2d50f744a8c1551322390aef99bfc5a1cdc17f6403a68cae205edf62c853bd9"
+    );
+    // Another round or shard is another message.
+    assert_ne!(
+        m,
+        canary_entry_message(&Hash32([0x11; 32]), 8, &Hash32([0x22; 32]))
+    );
+}
+
+#[test]
 fn canary_list_must_be_strictly_sorted() {
     let a = Canary {
         shard: keccak256(b"s"),

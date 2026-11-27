@@ -509,14 +509,14 @@ contract OnyxRevenueV2Test is CreditsBase {
     /// `OnyxRevenue` nor movable again; the revenue books still balance.
     function test_WithdrawToCreditsMovesTheBalanceOnce() public {
         _earn(1_000_000);
-        assertEq(rev.balanceOf(alice), 800_000);
+        assertEq(rev.balanceOf(alice), 600_000);
         uint256 unalloc = rev.unallocated();
         vm.expectEmit(true, false, false, true, address(pre));
-        emit OnyxPrepaidV2.Credited(alice, 800_000, 2);
+        emit OnyxPrepaidV2.Credited(alice, 600_000, 2);
         vm.prank(alice);
         rev.withdrawToCredits(IOnyxCredits(address(pre)));
         assertEq(rev.balanceOf(alice), 0);
-        assertEq(pre.spendable(alice), 800_000);
+        assertEq(pre.spendable(alice), 600_000);
         assertEq(cash.allowance(address(rev), address(pre)), 0, "no allowance left");
         assertEq(rev.unallocated(), unalloc, "revenue books unchanged");
         vm.expectRevert(OnyxRevenueV2.NothingOwed.selector);
@@ -541,7 +541,7 @@ contract OnyxRevenueV2Test is CreditsBase {
         vm.expectRevert(OnyxRevenue.Reentrancy.selector);
         vm.prank(alice);
         rev.withdrawToCredits(IOnyxCredits(address(reenter)));
-        assertEq(rev.balanceOf(alice), 800_000);
+        assertEq(rev.balanceOf(alice), 600_000);
         // Only `revenue` may tag a credit "earned": a direct depositFor with origin 2 fails.
         vm.expectRevert(OnyxPrepaidV2.BadOrigin.selector);
         vm.prank(alice);

@@ -36,5 +36,5 @@ docs/ops/deployment.md and a new client manifest, so the contract changes are gr
 
 | Step | State |
 |---|---|
-| 1 | Next. Not started |
+| 1 | All seven rules built with tests, not deployed (2026-11-27): the panel of at least 3 (L9S-5), canary reveals never miners (L9S-1), the validators' cut of a shard with no validator to the treasury (L9S-3), the stake check on verdicts (L9S-4, the first half), the slash that covers the rerun panel (L24-F6), the coordinator bond for each open round (L9S-6), the canary entry signed by the canary address (L9S-2). Next: one deployment of the seven on a local chain and on Base Sepolia, with new addresses in docs/ops/deployment.md and a new client manifest, then the rehearsal runs again |
 | 2 to 7 | Not started |

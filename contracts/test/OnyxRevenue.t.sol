@@ -331,6 +331,22 @@ contract MockLedgerView is IOnyxLedgerView {
         rv.push(OnyxLedger.Reveal({miner: m, root: r, binding: bytes32(0)}));
     }
 
+    mapping(address => bool) internal canaries;
+
+    function setCanary(address m) external {
+        canaries[m] = true;
+    }
+
+    function commitOf(uint64, bytes32, address m)
+        external
+        view
+        returns (OnyxLedger.Commit memory c)
+    {
+        c.exists = true;
+        c.revealed = true;
+        c.canary = canaries[m];
+    }
+
     function addMember(address v, uint16 a) external {
         members.push(v);
         agrees[v] = a;
@@ -408,6 +424,23 @@ contract OnyxRevenueUnitTest is Test {
         assertEq(r.lastAccepted(address(0xD)), 0);
     }
 
+    /// THREATS L9S-1: a canary's reveal of the final root is not a miner: no share of the
+    /// shard's revenue, no contributor pass; the real miner keeps the whole miner share.
+    function test_L9S1_ACanaryRevealIsNeverRegisteredAsAMiner() public {
+        OnyxRevenue r = _rev([uint16(5_000), 2_000, 1_000, 2_000]);
+        bytes32 root = keccak256("final");
+        OnyxCommit.CommitmentFields memory c = _fields(root);
+        lv.addReveal(address(0xA), root);
+        lv.addReveal(address(0xCA), root);
+        lv.setCanary(address(0xCA));
+        lv.set(root, OnyxCommit.bindingHash(c), true);
+        r.register(1, bytes32(uint256(1)), c);
+        (, uint32 miners,,,,,,) = r.books(1, bytes32(uint256(1)));
+        assertEq(miners, 1);
+        assertEq(r.lastAccepted(address(0xCA)), 0, "a canary earns no contributor pass");
+        assertGt(r.lastAccepted(address(0xA)), 0);
+    }
+
     /// A shard that pinned no label set has no label share: it goes to the miners.
     function test_NoLabelSetGivesTheLabelShareToTheMiners() public {
         OnyxRevenue r = _rev([uint16(5_000), 2_000, 1_000, 2_000]);
@@ -420,7 +453,11 @@ contract OnyxRevenueUnitTest is Test {
         cash.mint(address(this), 1_000);
         cash.approve(address(r), 1_000);
         r.pay(1, bytes32(uint256(3)), 1_000);
-        assertEq(r.claim(1, bytes32(uint256(3)), address(0xA)), 800, "50% + 20% + 10%");
+        assertEq(
+            r.claim(1, bytes32(uint256(3)), address(0xA)),
+            600,
+            "50% + 10%; no validator: that 20% is the treasury's (L9S-3)"
+        );
         assertEq(r.labelHeld(bytes32(0)), 0);
     }
 

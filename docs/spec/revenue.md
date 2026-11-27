@@ -37,7 +37,8 @@ agents. Decided in ADR-0025; built in `contracts/src/OnyxRevenue.sol`,
   reveal equals the final root; validators with an Agree only when no case decided the shard; the
   label set the shard pinned (its payee is read when each fee is split, REV-L1-F3).
 - R-REV-2 Split: `cut = amount * bps / 10000` per role, rounded down. No validators: their cut
-  goes to the miners. No label set: the label cut goes to the miners. A label set with no payee
+  goes to the treasury (THREATS L9S-3; ADR-0025 amendment of 2026-11-27; the contracts deployed
+  on Base Sepolia before it still pass it to the miners). No label set: the label cut goes to the miners. A label set with no payee
   yet: its cut is held for the set (`labelHeld`) and paid to the first payee named. No miners: the
   miners' cut goes to the treasury. Per head = cut / heads, rounded down. Treasury = amount minus
   everything paid to heads and the label share.

@@ -19,6 +19,11 @@ interface IOnyxLedgerView {
         );
     function revealsOf(uint64 id, bytes32 shard) external view returns (OnyxLedger.Reveal[] memory);
     function roundMembers(uint64 id) external view returns (address[] memory);
+    /// `miner`'s commit on (round, shard): its `canary` flag marks the coordinator's own reveal.
+    function commitOf(uint64 id, bytes32 shard, address miner)
+        external
+        view
+        returns (OnyxLedger.Commit memory);
     function tallyOf(uint64 id, bytes32 shard, address v)
         external
         view
@@ -237,7 +242,7 @@ contract OnyxRevenue {
 
     /// @notice Fix a final shard's recipients (R-REV-1). Permissionless and once. `f` must hash to
     /// the ledger's final binding, which proves the label set the shard pinned. Miners: every
-    /// reveal equal to the final root. Validators: round members with an Agree on the shard,
+    /// reveal equal to the final root that is not a canary (L9S-1). Validators: round members with an Agree on the shard,
     /// only when no case decided it (`closed` false: unanimous and undisputed, so every Agree
     /// was right); a case paid its panel itself. Cost: O(reveals + members) view calls.
     function register(uint64 id, bytes32 shard, OnyxCommit.CommitmentFields calldata f)
@@ -258,6 +263,9 @@ contract OnyxRevenue {
         for (uint256 i = 0; i < rv.length; i++) {
             address m = rv[i].miner;
             if (rv[i].root != finalRoot || roleOf[id][shard][m] & MINER != 0) continue;
+            // THREATS L9S-1: a canary is the coordinator's own known answer, never a miner. It
+            // takes no share of the shard's revenue and earns no contributor pass.
+            if (ledger.commitOf(id, shard, m).canary) continue;
             roleOf[id][shard][m] |= MINER;
             miners++;
             _accept(m, finalizedAt);
@@ -405,10 +413,10 @@ contract OnyxRevenue {
         uint256 mc = amount * minersBps / BPS;
         uint256 vc = amount * validatorsBps / BPS;
         label = amount * labelsBps / BPS;
-        if (validators == 0) {
-            mc += vc;
-            vc = 0;
-        }
+        // THREATS L9S-3: with no validator to pay (a shard a case closed), the validators' cut
+        // goes to the treasury, never to the miners: a miner gains nothing by challenging its
+        // own shard. It falls out of `toTreasury` below.
+        if (validators == 0) vc = 0;
         if (!hasLabel) {
             mc += label;
             label = 0;

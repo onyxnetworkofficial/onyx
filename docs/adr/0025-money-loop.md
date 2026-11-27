@@ -109,6 +109,20 @@ bought; the token can say whether a `(payer, nonce)` authorization was used
    puts back receipts skipped with why 2 (payment not seen as used yet) or 4 (shard not registered
    yet), at most 8 posts each; then they are dropped and counted.
 
+## Amendment (THREATS L9S-1 and L9S-3, 2026-11-27, Phase H step 1)
+
+Built, not deployed: the contracts on Base Sepolia keep the first rule until the next deployment.
+
+1. **The validators' cut with no validator to pay goes to the treasury, not to the miners
+   (L9S-3).** Decision item 4 passed it to the miners. A shard that a case closed registers no
+   validators, so a miner could challenge its own correct shard and move the validators' 20% of
+   that shard's revenue to the miners for good. The label share with no label set still goes to
+   the miners. `revenue::split` and `OnyxRevenue.split` changed together; the shared vectors
+   (`fixtures/revenue/vectors.json`) were made again.
+2. **A canary's reveal is never registered as a miner (L9S-1).** `register` skips a reveal whose
+   commit carries the `canary` flag: the coordinator's own known answer takes no share of a
+   shard's revenue and earns no contributor pass.
+
 ## Alternatives considered
 - A token with fee rebates (The Graph, Ocean): rejected for now (option A: USDC only).
 - Splitting at credit time into every balance: O(heads) per receipt; pull claims keep `credit`

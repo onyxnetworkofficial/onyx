@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {OnyxLedger, IERC20Min} from "./OnyxLedger.sol";
 import {OnyxMerkle} from "./OnyxMerkle.sol";
 import {OnyxRound} from "./OnyxRound.sol";
+import {OnyxSig} from "./OnyxSig.sol";
 
 /// @notice What the extension reads from the dispute game.
 interface IDisputesRelease {
@@ -54,11 +55,16 @@ contract OnyxSettlementExt is OnyxLedger {
 
     /// @notice Open the canary list committed in the round config (once per round, so it lives
     /// here, M6-L2-F1 size). Each canary must match an
-    /// actual reveal and come from an address whose first commit is in this round.
-    function openCanaries(uint64 id, OnyxRound.Canary[] calldata list, bytes32 salt)
-        external
-        onlyCoordinator
-    {
+    /// actual reveal and come from an address whose first commit is in this round. Each entry
+    /// carries the canary address's own signature over `canaryEntryDigest` (THREATS L9S-2): only
+    /// a key the coordinator holds can be listed, never a newcomer's honest reveal.
+    function openCanaries(
+        uint64 id,
+        OnyxRound.Canary[] calldata list,
+        bytes32 salt,
+        bytes[] calldata sigs
+    ) external onlyCoordinator {
+        if (sigs.length != list.length) revert CanaryMismatch();
         Round storage r = _round(id);
         if (
             r.voided || r.canariesResolved || block.number < r.cfg.revealClose
@@ -78,11 +84,21 @@ contract OnyxSettlementExt is OnyxLedger {
                 revert CanaryMismatch();
             }
             if (firstCommitRound[c.miner] != id + 1) revert CanaryMismatch();
+            if (OnyxSig.recover(canaryEntryDigest(id, c.shard), sigs[i]) != c.miner) {
+                revert CanaryMismatch();
+            }
             s.hasCanary = true;
             commits[id][c.shard][c.miner].canary = true;
         }
-        r.canariesResolved = true;
+        _canariesDone(r);
         emit CanariesOpened(id, list.length);
+    }
+
+    /// @notice What a canary address signs (EIP-191) to be listed in `openCanaries` for
+    /// (round, shard): "onyx-canary-v1" || ledger id || round (8 bytes, big-endian) || shard.
+    /// The ledger id binds chain and contract, so the signature opens nothing elsewhere.
+    function canaryEntryDigest(uint64 id, bytes32 shard) public view returns (bytes32) {
+        return OnyxSig.eip191Digest(abi.encodePacked("onyx-canary-v1", ledgerId(), id, shard));
     }
 
     /// @notice True if `row` is row `index` of `leafCount` under the finalized root.

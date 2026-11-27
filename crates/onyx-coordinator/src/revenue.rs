@@ -71,8 +71,8 @@ pub struct Shares {
 
 /// Split `amount` (micro-USDC) by `s` among `r` (R-REV-2): each role's cut is
 /// `amount * bps / BPS` rounded down; a role with nobody to pay passes its cut
-/// on (validators and the label share to the miners, the miners' cut to the
-/// treasury); each head gets the cut divided by the heads, rounded down; every
+/// on (the label share to the miners; the validators' cut and the miners' cut
+/// to the treasury, THREATS L9S-3); each head gets the cut divided by the heads, rounded down; every
 /// remainder goes to the treasury, so the parts always sum to `amount`.
 /// Saturates instead of overflowing (amounts are micro-USDC, far below 2^100).
 pub fn split(amount: u128, s: &RevenueSplit, r: &Recipients) -> Shares {
@@ -80,8 +80,9 @@ pub fn split(amount: u128, s: &RevenueSplit, r: &Recipients) -> Shares {
     let mut miners_cut = cut(s.miners_bps);
     let mut validators_cut = cut(s.validators_bps);
     let mut label = cut(s.labels_bps);
+    // THREATS L9S-3: no validator to pay (a shard a case closed): that cut goes to
+    // the treasury with the remainders, never to the miners.
     if r.validators == 0 {
-        miners_cut += validators_cut;
         validators_cut = 0;
     }
     if !r.label_set {
@@ -134,17 +135,18 @@ mod tests {
     #[test]
     fn missing_roles_pass_their_cut_on_and_dust_goes_to_the_treasury() {
         let s = RevenueSplit::default();
-        // No validators, no label set: miners take 80%.
+        // No validators, no label set: miners take 60% (their 50% and the label
+        // 10%); the validators' 20% is the treasury's (THREATS L9S-3).
         let r = Recipients {
             miners: 3,
             validators: 0,
             label_set: false,
         };
         let sh = split(1_000, &s, &r);
-        assert_eq!(sh.per_miner, 266);
+        assert_eq!(sh.per_miner, 200);
         assert_eq!(sh.per_validator, 0);
         assert_eq!(sh.label, 0);
-        assert_eq!(sh.treasury, 1_000 - 798);
+        assert_eq!(sh.treasury, 1_000 - 600);
         // No miner matched the final root: their cut is the treasury's.
         let none = Recipients {
             miners: 0,

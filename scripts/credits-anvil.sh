@@ -2,7 +2,7 @@
 # The credits ledger end to end on a local anvil (contributor loop CL6, ADR-0056, THREATS CL6).
 # Deploys a mock USDC with a real EIP-3009 receiveWithAuthorization, OnyxRevenueV2 (one shard book
 # whose only miner is `miner`), OnyxPrepaidV2 and an OnyxRegistry with one announced draw. Then:
-# - the miner (it holds ETH) earns 80% of a 1,000,000 fee and moves it into credits with
+# - the miner (it holds ETH) earns 60% of a 1,000,000 fee and moves it into credits with
 #   `withdrawToCredits` (origin "earned"); a forged "earned" tag from anyone else reverts;
 # - `examples/credits-rehearsal.rs` runs the API: an observer holding NO ETH deposits through the
 #   relayer, posts its commit and the receipt for it through the relayer, each paid by a voucher
@@ -94,7 +94,7 @@ c rpc anvil_mine 0x3 >/dev/null
 fact=$(c call "$registry" 'factKey(bytes32,bytes32,uint64)(bytes32)' "$metric" "$subject" 1000000)
 sendu "$deployer" "$registry" 'fixBeacon(bytes32,uint32)' "$fact" 0
 
-# Earned credit: the miner's 80% of a 1,000,000 fee on its shard, moved into credits.
+# Earned credit: the miner's 60% of a 1,000,000 fee on its shard, moved into credits.
 root=$(kk "credits demo root")
 zero=0x0000000000000000000000000000000000000000000000000000000000000000
 packed=0x$(python3 -I -c 'print(b"onyx-commitment-v1".hex())')${root#0x}0000000000000000$(printf '0%.0s' $(seq 384))
@@ -158,7 +158,7 @@ lines = one("observer_lines")
 assert lines["kinds"] == ["relay_hold", "gas", "relay_hold", "gas", "relay_hold", "gas", "relay_hold", "release", "relay_hold", "release"], lines
 assert (one("lines_without_proof")["status"], one("lines_without_proof")["code"]) == (403, "account_proof_required")
 miner = one("miner_account")["view"]
-assert miner["credited"]["earned"] == "800000" and miner["spendable"] == "800000", miner
+assert miner["credited"]["earned"] == "600000" and miner["spendable"] == "600000", miner
 p1, p2 = s["pass"]
 assert (p1["redeemed"], p1["relayerPaid"], p1["allocated"]) == (1, "4000", 0) and p1["relayerTx"], p1
 assert (p2["redeemed"], p2["relayerPaid"], p2["relayerTx"]) == (0, "0", None), p2
@@ -167,7 +167,7 @@ for k in ("deposit", "commit", "receipt"):
 PY
 [ "$eth" = 0 ] || fail "the observer holds $eth wei; it must have needed none"
 [ "$dep $red $ex" = "5000000 4000 0" ] || fail "observer account ($dep, $red, $ex), want (5000000, 4000, 0)"
-[ "$mdep $mred" = "800000 0" ] || fail "miner account ($mdep, $mred), want (800000, 0)"
+[ "$mdep $mred" = "600000 0" ] || fail "miner account ($mdep, $mred), want (600000, 0)"
 [ "$pool" = 0 ] || fail "pool $pool, want 0"
 [ "$paid" = 4000 ] || fail "relayer paid $paid, want 4000"
 [ "$held" = $(( dep - red + mdep - mred + pool )) ] || fail "conservation: held $held != unspent balances + pool"
