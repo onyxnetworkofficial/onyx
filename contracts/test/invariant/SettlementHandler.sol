@@ -10,6 +10,9 @@ import {OnyxDisputes} from "../../src/OnyxDisputes.sol";
 import {OnyxCommit} from "../../src/OnyxCommit.sol";
 import {OnyxRound} from "../../src/OnyxRound.sol";
 import {OnyxSig} from "../../src/OnyxSig.sol";
+import {OnyxBeacon} from "../../src/OnyxBeacon.sol";
+import {IOnyxBeaconStore} from "../../src/OnyxBeaconStore.sol";
+import {OnyxDevBeaconStore} from "../../src/OnyxDevBeaconStore.sol";
 import {MockUSDC} from "../mocks/MockUSDC.sol";
 
 /// Handler for the settlement + dispute invariants (L2 contract audit, docs/audit/2026-10-13-contracts.md).
@@ -24,6 +27,7 @@ import {MockUSDC} from "../mocks/MockUSDC.sol";
 contract SettlementHandler is Test {
     MockUSDC public usdc;
     OnyxDisputes public dsp;
+    OnyxDevBeaconStore public beacons;
     OnyxSettlement public st;
     OnyxSettlementExt public sx;
 
@@ -153,6 +157,12 @@ contract SettlementHandler is Test {
     constructor() {
         usdc = new MockUSDC();
         dsp = new OnyxDisputes();
+        // ADR-0068: a clock after drand's first round, and the local chain's settable store.
+        vm.warp(1_800_000_000);
+        beacons = new OnyxDevBeaconStore();
+        beacons.set(
+            OnyxBeacon.roundAfter(uint64(block.timestamp) + 900), keccak256("a drand value")
+        );
         st = new OnyxSettlement(
             IERC20Min(address(usdc)),
             address(this),
@@ -161,7 +171,8 @@ contract SettlementHandler is Test {
             UNBOND_DELAY,
             MIN_STAKE,
             MIN_COORD_BOND,
-            CANARY_SLASH
+            CANARY_SLASH,
+            IOnyxBeaconStore(address(beacons))
         );
         sx = OnyxSettlementExt(address(st));
         dsp.bind(sx);
@@ -267,7 +278,9 @@ contract SettlementHandler is Test {
         c.revealClose = n + 40;
         c.minBond = MIN_BOND;
         c.canaryCommit = canaryCommit_;
-        c.beaconHeight = n + 40;
+        // The drand round due 15 minutes from now (its value is set in the constructor: the
+        // handler never moves the clock).
+        c.beaconRound = OnyxBeacon.roundAfter(uint64(block.timestamp) + 900);
         c.validation = OnyxRound.ValidationConfig({
             verdictCommitClose: n + 75,
             verdictRevealClose: n + 95,
@@ -550,7 +563,7 @@ contract SettlementHandler is Test {
 
     function _drawSeed(uint256 rSeed) internal {
         if (rounds.length == 0) return;
-        try st.drawSeed(_round(rSeed).id) {
+        try OnyxSettlementExt(address(st)).drawSeed(_round(rSeed).id) {
             ok["drawSeed"]++;
         } catch {}
     }
@@ -773,7 +786,12 @@ contract SettlementHandler is Test {
 
     function _draw(uint256 cSeed) internal {
         if (caseRecs.length == 0) return;
-        try dsp.draw(caseRecs[cSeed % caseRecs.length].id) {
+        bytes32 id = caseRecs[cSeed % caseRecs.length].id;
+        // ADR-0068 item 4: the current level's drand round, delivered once (anyone may).
+        (,,,,,, uint256 levels) = dsp.caseInfo(id);
+        uint64 pr = dsp.panelBeacon(id, uint32(levels - 1));
+        if (beacons.randomnessOf(pr) == bytes32(0)) beacons.set(pr, keccak256(abi.encode(pr)));
+        try dsp.draw(id) {
             ok["draw"]++;
         } catch {}
     }
@@ -1249,7 +1267,7 @@ contract SettlementHandler is Test {
             OnyxRound.RoundConfig memory c = sx.roundConfig(r.id);
             uint256[7] memory at = [
                 uint256(c.commitClose),
-                uint256(c.beaconHeight) + 1,
+                uint256(c.revealClose) + 1,
                 uint256(c.validation.verdictCommitClose),
                 uint256(c.validation.verdictRevealClose),
                 uint256(c.validation.canaryOpenClose),
@@ -1299,7 +1317,7 @@ contract SettlementHandler is Test {
         for (uint256 k = c0; k < commitRecs.length; k++) {
             if (_rand(seed, "reveal", k, 0) % 10 < 8) _reveal(k);
         }
-        vm.roll(uint256(c.beaconHeight) + 1);
+        vm.roll(uint256(c.revealClose) + 1);
         if (_rand(seed, "seed", 0, 0) % 20 != 0) _drawSeed(ri);
         uint256 v0 = verdictRecs.length;
         for (uint256 k = c0; k < commitRecs.length; k++) {
@@ -1378,7 +1396,8 @@ contract SettlementHandler is Test {
         }
         {
             (, uint64 drawnAt, uint64 anchor2,) = dsp.panel(id, lv);
-            uint256 end = drawnAt == 0 ? uint256(anchor2) + 257 : uint256(drawnAt) + 30;
+            uint256 end =
+                drawnAt == 0 ? uint256(anchor2) + dsp.DRAW_WINDOW() + 1 : uint256(drawnAt) + 30;
             if (end > block.number) vm.roll(end);
         }
         _resolve(ci);

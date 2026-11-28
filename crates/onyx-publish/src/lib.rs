@@ -84,7 +84,9 @@
 //! chain node could not be reached, answered 429 or 5xx or was rate-limited,
 //! the transaction was not mined before the deadline, an earlier transaction
 //! of the gas key is still unmined, the anchor was not final within
-//! `--wait-secs`, or the Onyx node kept answering "try again". `anchor` and
+//! `--wait-secs`, the Onyx node kept answering "try again", or it took a
+//! catalog twice and did not serve it back (`catalog-upload` reads each
+//! catalog back after its 2xx, THREATS PUB-CAT-1). `anchor` and
 //! `catalog-anchor` keep what they sent (nonce, hashes, fees; never a key)
 //! beside the report and, run again, replace their own transaction once it
 //! has been unmined for `--stuck-secs`, with a higher fee under
@@ -175,6 +177,9 @@ pub mod classes {
     pub const NODE_ERROR: &str = "node_error";
     /// The Onyx node could not be reached.
     pub const NODE_UNREACHABLE: &str = "node_unreachable";
+    /// The Onyx node took a catalog (2xx) twice but did not serve it back
+    /// (THREATS PUB-CAT-1).
+    pub const NOT_HELD: &str = "not_held";
 }
 
 /// Why `anchor`, `catalog-anchor`, `upload` or `catalog-upload` stopped.
@@ -1693,25 +1698,27 @@ fn client() -> Client {
     hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https)
 }
 
-/// One request: the status, the JSON answer and its `retry-after` seconds.
-async fn send(
-    c: &Client,
-    method: hyper::Method,
-    url: &str,
-    ctype: &str,
-    body: hyper::body::Bytes,
-) -> Res<(u16, Value, Option<u64>)> {
-    check_facilitator_url(url).map_err(|e| e.replacen("facilitator", "node", 1))?;
-    send_checked(c, method, url, ctype, body).await
-}
-
-/// [`send`] for a URL whose base the caller checked (a query may follow it).
+/// One request to a node: the status, the JSON answer and its `retry-after`
+/// seconds. The caller checked the base URL with
+/// `check_facilitator_url` (a query may follow it).
 async fn send_checked(
     c: &Client,
     method: hyper::Method,
     url: &str,
     ctype: &str,
     body: hyper::body::Bytes,
+) -> Res<(u16, Value, Option<u64>)> {
+    send_limited(c, method, url, ctype, body, 4 << 20).await
+}
+
+/// [`send_checked`] with an answer of at most `limit` bytes.
+async fn send_limited(
+    c: &Client,
+    method: hyper::Method,
+    url: &str,
+    ctype: &str,
+    body: hyper::body::Bytes,
+    limit: usize,
 ) -> Res<(u16, Value, Option<u64>)> {
     let req = hyper::Request::builder()
         .method(method)
@@ -1730,7 +1737,7 @@ async fn send_checked(
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.trim().parse::<u64>().ok());
-    let b = http_body_util::Limited::new(r.into_body(), 4 << 20)
+    let b = http_body_util::Limited::new(r.into_body(), limit)
         .collect()
         .await
         .map_err(|e| format!("node answer unreadable: {e}"))?
@@ -2356,6 +2363,106 @@ async fn catalog_anchor_cmd(o: &Opts) -> Result<(), Stop> {
     anchor::post_report(rpc, chain_id, &book, gas, &r, &conflict, &opts).await
 }
 
+/// Largest answer of `GET /v1/bulk/catalogs/{publisher}/{n}`: the catalog and
+/// its report in hex (twice their bytes) and a little JSON.
+const CATALOG_ANSWER_BYTES: usize = 2 * onyx_bulk::catalog::MAX_CATALOG_BYTES + (64 << 10);
+
+/// Upload catalog `body` (catalog `number` of `publisher`, `root`) and read
+/// it back: a 2xx alone is not enough. On 2026-11-27 a node answered 2xx to
+/// catalog 24 and held none, and the 2,343 version uploads after it were
+/// refused for four hours (THREATS PUB-CAT-1). A node that does not serve
+/// the catalog back gets it once more (it takes a held catalog again without
+/// change); still not: transient `not_held`, before any version is sent.
+#[allow(clippy::too_many_arguments)]
+async fn upload_catalog(
+    c: &Client,
+    node: &str,
+    publisher: &str,
+    number: u64,
+    root: &str,
+    body: hyper::body::Bytes,
+    wait: Duration,
+    pause: Duration,
+) -> Result<(), Stop> {
+    let post = format!("{node}/v1/bulk/catalogs");
+    for again in [false, true] {
+        if again {
+            eprintln!(
+                "catalog: the node took catalog {number} but does not serve it back; uploading it once more (THREATS PUB-CAT-1)"
+            );
+        }
+        send_until(
+            c,
+            hyper::Method::POST,
+            &post,
+            "application/json",
+            body.clone(),
+            wait,
+            pause,
+            "catalog",
+        )
+        .await?;
+        if held_back(c, node, publisher, number, root, pause).await? {
+            return Ok(());
+        }
+    }
+    Err(Stop::transient(
+        classes::NOT_HELD,
+        format!("catalog: the node answered 2xx twice but serves no catalog {number} of {publisher} with root {root} (THREATS PUB-CAT-1)"),
+    ))
+}
+
+/// Whether the node serves catalog `number` of `publisher` with `root`
+/// (`GET /v1/bulk/catalogs/{publisher}/{number}`): a 404 or another root is
+/// no; passing answers and a lost connection are tried again, `pause` apart.
+async fn held_back(
+    c: &Client,
+    node: &str,
+    publisher: &str,
+    number: u64,
+    root: &str,
+    pause: Duration,
+) -> Result<bool, Stop> {
+    let url = format!("{node}/v1/bulk/catalogs/{publisher}/{number}");
+    check_facilitator_url(&url).map_err(|e| e.replacen("facilitator", "node", 1))?;
+    let mut tries = 0;
+    loop {
+        let a = send_limited(
+            c,
+            hyper::Method::GET,
+            &url,
+            "application/json",
+            hyper::body::Bytes::new(),
+            CATALOG_ANSWER_BYTES,
+        )
+        .await;
+        let d = match a {
+            Ok((200, v, _)) => {
+                return Ok(v["number"] == json!(number) && v["root"].as_str() == Some(root))
+            }
+            Ok((404, _, _)) => return Ok(false),
+            Ok((s, v, after)) if passing(s, &v) && tries < TRANSIENT_TRIES => {
+                pause.max(Duration::from_secs(after.unwrap_or(0).min(MAX_RETRY_SECS)))
+            }
+            Err(_) if tries < TRANSIENT_TRIES => pause,
+            Ok((s, v, _)) => {
+                return Err(Stop::transient(
+                    classes::NOT_HELD,
+                    format!("catalog read-back answered {s}: {v}"),
+                ))
+            }
+            Err(e) => {
+                return Err(Stop::transient(
+                    classes::NODE_UNREACHABLE,
+                    format!("catalog read-back: {e}"),
+                ))
+            }
+        };
+        tries += 1;
+        tokio::time::sleep(d).await;
+    }
+}
+
 async fn catalog_upload_cmd(o: &Opts) -> Result<(), Stop> {
     o.only(&["catalog", "node", "wait-secs"])?;
     let path = PathBuf::from(o.req("catalog")?);
@@ -2366,16 +2473,15 @@ async fn catalog_upload_cmd(o: &Opts) -> Result<(), Stop> {
     let wait = Duration::from_secs(o.num("wait-secs", 0)?);
     let body =
         json!({"catalog": hx(&borsh::to_vec(&c).map_err(|e| e.to_string())?), "report": hx(&r)});
-    let cl = client();
-    send_until(
-        &cl,
-        hyper::Method::POST,
-        &format!("{node}/v1/bulk/catalogs"),
-        "application/json",
+    upload_catalog(
+        &client(),
+        &node,
+        &c.header.publisher.0,
+        c.header.number,
+        &c.header.root().to_string(),
         hyper::body::Bytes::from(body.to_string().into_bytes()),
         wait,
         Duration::from_secs(RETRY_SECS),
-        "catalog",
     )
     .await?;
     println!(
@@ -2616,6 +2722,67 @@ mod tests {
         .await
         .expect_err("bad URL");
         assert_eq!(e.class(), None, "{e:?}");
+    }
+
+    /// THREATS PUB-CAT-1 (2026-11-27): a node that answers 2xx to a catalog
+    /// but serves none back gets it once more; twice, the upload stops with
+    /// `not_held` before any version upload is refused for it.
+    #[tokio::test]
+    async fn a_catalog_the_node_does_not_serve_back_is_sent_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let up = |url: String| async move {
+            upload_catalog(
+                &client(),
+                &url,
+                "pub",
+                24,
+                "0xab",
+                hyper::body::Bytes::from_static(b"{\"c\":1}"),
+                Duration::ZERO,
+                Duration::from_millis(1),
+            )
+            .await
+        };
+        let held = r#"{"publisher":"pub","number":24,"root":"0xab"}"#;
+        let gone = r#"{"error":{"code":"bulk_unknown_catalog"}}"#;
+        // Taken and served back: one upload, one read.
+        let (url, seen) = scripted_node(vec![(201, "{}"), (200, held)]).await;
+        up(url).await.expect("held");
+        assert_eq!(seen.load(SeqCst), 2);
+        // The 2xx of 2026-11-27, then held after the second upload.
+        let (url, seen, bodies) =
+            scripted_node_log(vec![(201, "{}"), (404, gone), (200, held), (200, held)]).await;
+        up(url).await.expect("held after the second upload");
+        assert_eq!(seen.load(SeqCst), 4);
+        let sent: Vec<bool> = bodies
+            .lock()
+            .expect("log")
+            .iter()
+            .map(|b| !b.is_empty())
+            .collect();
+        assert_eq!(
+            sent,
+            [true, false, true, false],
+            "upload, read, upload, read"
+        );
+        // Never served back: transient, two uploads in all.
+        let (url, seen) =
+            scripted_node(vec![(201, "{}"), (404, gone), (200, "{}"), (404, gone)]).await;
+        let e = up(url).await.expect_err("not held");
+        assert_eq!(e.class(), Some(classes::NOT_HELD), "{e:?}");
+        assert_eq!(seen.load(SeqCst), 4);
+        // Another catalog under the number: the second upload meets the
+        // node's conflict, a refusal.
+        let other = r#"{"publisher":"pub","number":24,"root":"0xcd"}"#;
+        let conflict = r#"{"error":{"code":"bulk_catalog_conflict"}}"#;
+        let (url, _) = scripted_node(vec![(201, "{}"), (200, other), (409, conflict)]).await;
+        let e = up(url).await.expect_err("conflict");
+        assert_eq!(e.class(), None, "{e:?}");
+        // A busy read is tried again.
+        let busy = r#"{"error":{"code":"rate_limited"}}"#;
+        let (url, seen) = scripted_node(vec![(201, "{}"), (429, busy), (200, held)]).await;
+        up(url).await.expect("held");
+        assert_eq!(seen.load(SeqCst), 3);
     }
 
     #[test]

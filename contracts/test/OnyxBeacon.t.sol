@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {OnyxBeacon} from "../src/OnyxBeacon.sol";
 import {OnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
+import {OnyxDevBeaconStore} from "../src/OnyxDevBeaconStore.sol";
 
 contract BeaconProbe {
     function messagePoint(uint64 round) external view returns (bool, bytes memory) {
@@ -164,5 +165,56 @@ contract OnyxBeaconTest is Test {
         assertTrue(a != store.seedFor(round, address(this), "panel", bytes32(uint256(7))));
         assertTrue(a != store.seedFor(round, address(this), "sampling", bytes32(uint256(8))));
         assertEq(a, store.seedFor(round, address(this), "sampling", bytes32(uint256(7))));
+    }
+
+    /// ADR-0068 amendment 2 (THREATS BCN-LAG-1): the store's clock is the chain's, or the due
+    /// time of the newest delivered round when that is later; an older round never moves it
+    /// back, and a chain ahead of every delivered round keeps its own clock.
+    function test_BCN_LAG_1_TheStoreClockFollowsTheNewestDeliveredRound() public {
+        OnyxBeaconStore store = new OnyxBeaconStore();
+        (uint64 r0, bytes memory s0,,) = _round(0);
+        (uint64 r1, bytes memory s1,,) = _round(1);
+        (uint64 lo, uint64 hi, bytes memory slo, bytes memory shi) =
+            r0 < r1 ? (r0, r1, s0, s1) : (r1, r0, s1, s0);
+        vm.warp(OnyxBeacon.dueTime(lo) - 1_000);
+        assertEq(store.clock(), block.timestamp, "nothing delivered: the chain's clock");
+        store.deliver(hi, shi);
+        assertEq(store.latestRound(), hi);
+        assertEq(store.clock(), OnyxBeacon.dueTime(hi), "a lagging chain is pushed forward");
+        store.deliver(lo, slo);
+        assertEq(store.latestRound(), hi, "an older round never moves it back");
+        vm.warp(OnyxBeacon.dueTime(hi) + 50);
+        assertEq(store.clock(), block.timestamp, "a chain ahead keeps its own clock");
+    }
+
+    /// ADR-0068 build plan item 1: the settable store exists on a local chain only, takes a
+    /// value once, and gives the same seed as the real store for the same value.
+    function test_ADR0068_TheDevStoreIsLocalOnlyAndSeedsLikeTheRealOne() public {
+        (uint64 round, bytes memory sig,, bytes32 randomness) = _round(1);
+        OnyxBeaconStore real = new OnyxBeaconStore();
+        real.deliver(round, sig);
+        OnyxDevBeaconStore dev = new OnyxDevBeaconStore();
+        vm.expectRevert(OnyxDevBeaconStore.NotTheRound.selector);
+        dev.set(round, bytes32(0));
+        dev.set(round, randomness);
+        vm.expectRevert(OnyxDevBeaconStore.NotTheRound.selector);
+        dev.set(round, keccak256("another"));
+        assertEq(
+            dev.seedFor(round, address(7), "sampling", bytes32(uint256(1))),
+            real.seedFor(round, address(7), "sampling", bytes32(uint256(1)))
+        );
+        assertEq(dev.dueTime(round), OnyxBeacon.GENESIS_TIME + (round - 1) * 3);
+        assertEq(real.dueTime(1), OnyxBeacon.GENESIS_TIME);
+        // `set` names rounds ahead of the local clock: only `tick` moves the clock.
+        assertEq(dev.clock(), block.timestamp);
+        dev.tick(round + 1_000_000);
+        assertEq(dev.clock(), OnyxBeacon.dueTime(round + 1_000_000));
+        vm.chainId(84_532);
+        vm.expectRevert(abi.encodeWithSelector(OnyxDevBeaconStore.WrongChain.selector, 84_532));
+        dev.tick(round + 2_000_000);
+        vm.expectRevert(abi.encodeWithSelector(OnyxDevBeaconStore.WrongChain.selector, 84_532));
+        new OnyxDevBeaconStore();
+        vm.expectRevert(abi.encodeWithSelector(OnyxDevBeaconStore.WrongChain.selector, 84_532));
+        dev.set(round + 1, randomness);
     }
 }

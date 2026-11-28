@@ -347,13 +347,12 @@ fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
 #[test]
 fn seed_draw_voids_at_each_edge() {
     // Verdict window: at + 20 <= verdict_commit_close.
-    assert!(!seed_draw_voids(201, 300, 280));
-    assert!(seed_draw_voids(201, 300, 281));
-    // Beacon window: at - beacon <= 256.
-    assert!(!seed_draw_voids(201, 1_000, 457));
-    assert!(seed_draw_voids(201, 1_000, 458));
-    // Before the beacon nothing has lapsed.
-    assert!(!seed_draw_voids(201, 1_000, 100));
+    assert!(!seed_draw_voids(300, 280));
+    assert!(seed_draw_voids(300, 281));
+    // A drand value does not expire: only the verdict window counts (ADR-0068).
+    assert!(!seed_draw_voids(1_000, 458));
+    assert!(!seed_draw_voids(1_000, 980));
+    assert!(seed_draw_voids(1_000, 981));
 }
 
 #[test]
@@ -455,8 +454,9 @@ fn validation_starts_once_in_its_window() {
         Validation::new(&c.round, wrong, keccak256(b"b"), 210, &mut c.ledger).err(),
         Some(ValidationError::BadValidator)
     );
+    // Not before the reveals close (height 200; ADR-0068: no beacon height after it).
     assert_eq!(
-        c.validation_at(200).err(),
+        c.validation_at(199).err(),
         Some(ValidationError::WrongPhase)
     );
     assert_eq!(

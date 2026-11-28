@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxSettlementReviewTest} from "./OnyxSettlementReview.t.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
+import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 
 /// M6 loop 44: unrevealed verdict commits are slashed once each at round level, whatever the
@@ -123,10 +124,10 @@ contract OnyxSettlementL44Test is OnyxSettlementReviewTest {
 
     /// Stakes now stay locked through the dispute tail (ADR-0024 item 3): `settleRound` and
     /// a void still slash after `pendingClose`, and nothing slashes once the lock has ended
-    /// (base + 1876 here), when stakes may have been withdrawn.
+    /// (base + 9556 here), when stakes may have been withdrawn.
     function test_L44_F7_NoRoundLevelSlashAfterLocksEnd() public {
         _disputedRound();
-        vm.roll(base + 1876);
+        vm.roll(base + 9556);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
         st.settleRound(ID);
         st.voidShard(ID, shard);
@@ -146,7 +147,7 @@ contract OnyxSettlementL44Test is OnyxSettlementReviewTest {
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
         vm.roll(base + 300); // past verdictCommitClose: the seed voids
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         vm.roll(base + 400);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
         st.settleRound(ID);
@@ -233,7 +234,7 @@ contract OnyxSettlementL44Test is OnyxSettlementReviewTest {
         _openCfg(_cfg());
         address[] memory ms = _commitRevealAll();
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         address[] memory mem = st.roundMembers(ID);
         // Every member but the standbys (the dispute panel pool, L29-F4) commits on every reveal.
         for (uint256 i = 0; i < mem.length; i++) {
@@ -268,7 +269,7 @@ contract OnyxSettlementL44Test is OnyxSettlementReviewTest {
         _openCfg(_cfg());
         address[] memory ms = _commitRevealAll();
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         address[] memory mem = st.roundMembers(ID);
         for (uint256 i = 0; i < mem.length; i++) {
             for (uint256 j = 0; j < 3; j++) {

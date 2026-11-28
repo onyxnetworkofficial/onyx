@@ -6,8 +6,10 @@ import {OnyxSettlementFixture} from "./OnyxSettlement.t.sol";
 import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxDisputes} from "../src/OnyxDisputes.sol";
 import {OnyxLedger, IERC20Min} from "../src/OnyxLedger.sol";
+import {OnyxDevBeaconStore} from "../src/OnyxDevBeaconStore.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 import {OnyxRegistry, IRegistryLedger} from "../src/OnyxRegistry.sol";
 import {OnyxMerkle} from "../src/OnyxMerkle.sol";
@@ -101,7 +103,7 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
         _reveal(m1, SALT1, root);
         _reveal(m2, SALT2, root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         _vote(OnyxRound.AGREE, bytes32(0), true);
         _openNoCanaries();
     }
@@ -136,6 +138,7 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
     function _draw(bytes32 id, uint32 lv) internal {
         (,, uint64 anchor,) = dsp.panel(id, lv);
         vm.roll(anchor + 1);
+        _deliverPanel(id, lv);
         dsp.draw(id);
     }
 
@@ -314,12 +317,101 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
         _solvent();
     }
 
-    /// Nobody draws the panel in its 256-block beacon window: the case goes to the rerun
+    /// ADR-0068 item 4: the panel is drawn from a drand round the contract picks (due at least
+    /// a minute after the request), only once somebody delivered it, and it depends on that
+    /// value: another value draws another panel.
+    function test_ADR0068_ThePanelIsDrawnFromItsDrandRound() public {
+        _vetoedShard(4);
+        bytes32 id = dsp.openRerun(ID, shard);
+        uint64 pr = dsp.panelBeacon(id, 0);
+        assertGe(beacons.dueTime(pr), block.timestamp + dsp.PANEL_BEACON_DELAY());
+        assertLt(beacons.dueTime(pr), block.timestamp + dsp.PANEL_BEACON_DELAY() + 3);
+        vm.roll(block.number + 1);
+        vm.expectRevert(OnyxDevBeaconStore.NotTheRound.selector);
+        dsp.draw(id);
+        uint256 snap = vm.snapshotState();
+        beacons.set(pr, keccak256("one drand value"));
+        dsp.draw(id);
+        (address[] memory a,,,) = dsp.panel(id, 0);
+        assertEq(a.length, 3);
+        vm.revertToState(snap);
+        beacons.set(pr, keccak256("another drand value"));
+        dsp.draw(id);
+        (address[] memory b,,,) = dsp.panel(id, 0);
+        assertEq(b.length, 3);
+        assertTrue(keccak256(abi.encode(a)) != keccak256(abi.encode(b)), "the value draws");
+    }
+
+    /// Review 3, finding A1: with blocks and time moving together at Base Sepolia's pace (a
+    /// block every 0.2 s), the panel's drand round is due long before the draw window ends,
+    /// so the panel is drawn, not sent to the coordinator's rerun. At 256 blocks (51 s) and a
+    /// 60 s delay no panel could ever be drawn there.
+    function test_ADR0068_APanelIsDrawableAtFastBlocks() public {
+        _vetoedShard(4);
+        bytes32 id = dsp.openRerun(ID, shard);
+        uint64 pr = dsp.panelBeacon(id, 0);
+        uint256 secs = beacons.dueTime(pr) - block.timestamp;
+        uint256 blocks = secs * 5; // 0.2 s a block
+        assertLt(blocks, dsp.DRAW_WINDOW(), "due inside the window at 0.2 s blocks");
+        vm.roll(block.number + blocks);
+        vm.warp(beacons.dueTime(pr));
+        beacons.set(pr, keccak256("a value at its own time"));
+        dsp.draw(id);
+        (address[] memory m,,,) = dsp.panel(id, 0);
+        assertEq(m.length, 3, "drawn");
+        assertEq(uint8(_state(id)), uint8(OnyxDisputes.State.Open));
+    }
+
+    /// THREATS BCN-SEAT-1: a panel counts only stake that was in place at its request block. A
+    /// top-up at or after the request is left out, every one of them while each comes within a
+    /// draw window of the one before; a top-up more than a window before the request counts.
+    function test_BCN_SEAT_1_ATopUpAfterTheRequestBuysNoSeat() public {
+        address v = vals[0];
+        uint128 s0 = _stake(v);
+        vm.roll(block.number + 10_000);
+        _fund(v, 3_000);
+        vm.prank(v);
+        st.stake(1_000);
+        vm.roll(block.number + dsp.DRAW_WINDOW() + 1);
+        uint64 anchor = uint64(block.number);
+        assertEq(sx().panelStakeOf(v, anchor), s0 + 1_000, "a top-up before the request counts");
+        vm.prank(v);
+        st.stake(1_000);
+        assertEq(sx().panelStakeOf(v, anchor), s0 + 1_000, "one in the request block does not");
+        vm.roll(block.number + 5);
+        vm.prank(v);
+        st.stake(1_000);
+        assertEq(_stake(v), s0 + 3_000);
+        assertEq(sx().panelStakeOf(v, anchor), s0 + 1_000, "every one after the request is out");
+        assertEq(sx().panelStakeOf(v, anchor + 6), s0 + 3_000, "a later request counts them all");
+    }
+
+    /// THREATS BCN-SEAT-1: the draw reads the stake in place at the level's request block: a
+    /// round member with none there is not drawn, whatever it holds by the time of the draw.
+    function test_BCN_SEAT_1_TheDrawCountsStakeAtTheRequest() public {
+        _vetoedShard(4);
+        bytes32 id = dsp.openRerun(ID, shard);
+        (,, uint64 anchor,) = dsp.panel(id, 0);
+        address out = spares[0];
+        vm.mockCall(
+            address(st),
+            abi.encodeCall(OnyxSettlementExt.panelStakeOf, (out, anchor)),
+            abi.encode(uint128(0))
+        );
+        _draw(id, 0);
+        (address[] memory p,,,) = dsp.panel(id, 0);
+        assertEq(p.length, 3);
+        for (uint256 i = 0; i < p.length; i++) {
+            assertTrue(p[i] != out, "no stake at the request, no seat");
+        }
+    }
+
+    /// Nobody draws the panel in its `DRAW_WINDOW` blocks: the case goes to the rerun
     /// instead of reverting (M5-L49-F3).
     function test_DrawLapseGoesToRerun() public {
         _vetoedShard(4);
         bytes32 id = dsp.openRerun(ID, shard);
-        vm.roll(block.number + 257);
+        vm.roll(block.number + dsp.DRAW_WINDOW() + 1);
         dsp.draw(id);
         assertEq(uint8(_state(id)), uint8(OnyxDisputes.State.RerunRequired));
         dsp.arbitrate(id, fields.root); // the coordinator (this test) posts its rerun
@@ -623,8 +715,8 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
         _unanimousOn(fields.root, 4);
         bytes32 id = _challenge(OTHER, 1_000);
         (,, uint64 anchor,) = dsp.panel(id, 0);
-        // pendingClose (base + 600) + tail 1276 = lockEnd base + 1876; the cap is 64 earlier.
-        uint256 cap = base + 1876 - 64;
+        // pendingClose (base + 600) + tail 8,956 = lockEnd base + 9,556; the cap is 64 earlier.
+        uint256 cap = base + 9556 - 64;
         vm.roll(cap - 10);
         assertGt(block.number, uint256(anchor) + dsp.DRAW_WINDOW());
         dsp.resolve(id); // never drawn: to the rerun
@@ -677,7 +769,7 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
     function test_L3_F1_EmptyWorkIsOfferedAgain() public {
         _open();
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         _openNoCanaries();
         st.finalizeShard(ID, shard);
         assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Empty));
@@ -852,7 +944,15 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
     function test_OpenRoundNeedsBoundDisputes() public {
         OnyxDisputes loose = new OnyxDisputes();
         OnyxSettlement s2 = new OnyxSettlement(
-            IERC20Min(address(usdc)), address(this), address(loose), "onyx.devnet", 50, 1, 1, 1
+            IERC20Min(address(usdc)),
+            address(this),
+            address(loose),
+            "onyx.devnet",
+            50,
+            1,
+            1,
+            1,
+            IOnyxBeaconStore(address(beacons))
         );
         bytes32[] memory ids = new bytes32[](0);
         OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](0);

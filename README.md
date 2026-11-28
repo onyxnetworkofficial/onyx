@@ -224,6 +224,7 @@ Contracts (`contracts/src`, Base Sepolia and local Anvil only):
 | Contract | What |
 |---|---|
 | [`IStakeToken`](contracts/src/IOnyxMarkets.sol) | The ERC-20 subset the stake and market contracts use (ADR-0042) |
+| [`IOnyxBeaconStore`](contracts/src/OnyxBeaconStore.sol) | What a contract reads from a beacon store (ADR-0068): the deployed `OnyxBeaconStore` |
 | [`OnyxCommit`](contracts/src/OnyxCommit.sol) | Commitment binding hash and commit hash (ADR-0011) |
 | [`OnyxCorrections`](contracts/src/OnyxCorrections.sol) | Correction markets (docs/contributor-loop.md CL7, ADR-0057): one Yes ("accurate") / No market per published numeric level-2 value |
 | [`OnyxDisputes`](contracts/src/OnyxDisputes.sol) | The on-chain dispute game of one Onyx ledger (ADR-0024; rules from ADR-0021) |

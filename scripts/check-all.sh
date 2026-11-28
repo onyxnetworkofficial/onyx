@@ -147,6 +147,21 @@ stage "corrections-anvil"
 # plan's pool without the original observers and the bettor, resolve and the payout.
 scripts/recheck-anvil.sh
 stage "recheck-anvil"
+# M8 rehearsal (docs/ops/demo-local.md): a full round and a dispute round on a local anvil with the
+# release driver. It is the only run that plays the settlement's whole call order from Rust, so a
+# changed contract call that the driver did not follow stops the gate here (L9S-2, 2026-11-27).
+# It reads the label fixture that a public snapshot leaves out while its rights are pending
+# (docs/ops/public-snapshot-exclude.txt, DATA-LICENSE.md section 1): a tree without it says so
+# and skips the rehearsal; the project's own gate always has it.
+if [ -f fixtures/labels/test.onyx.entities.btc.v1.json ]; then
+  cargo build --release --locked -q -p onyx-source-btc --example demo-local
+  ONYX_DEMO_DRIVER="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/demo-local" \
+    ONYX_DEMO_RPC_PORT="${ONYX_DEMO_RPC_PORT:-18645}" ONYX_DEMO_API_PORT="${ONYX_DEMO_API_PORT:-18503}" \
+    scripts/demo-local.sh --dispute >/dev/null
+else
+  echo "demo-local skipped: fixtures/labels/test.onyx.entities.btc.v1.json is not in this tree (label rights pending)"
+fi
+stage "demo-local"
 # ROADMAP C10 (ADR-0028 amendment 7): OnyxSignedBook deployed and pinned with the tooling the lead
 # runs live (reviewer == deployer refused), onyx-node refusing broken pins and serving level 3 only
 # against `settleable` at its finalized block, coordinator posts, censorship hold, clock skew.

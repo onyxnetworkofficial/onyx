@@ -9,7 +9,8 @@
 //! 2. the coordinator opens round 1 with the shard (the contract snapshots the
 //!    validator set and computes the round tag; Rust computes the same tag);
 //! 3. two miners run the recipe, commit (bonded, EIP-191 signed) and reveal;
-//! 4. the seed is drawn from the beacon block (Rust computes the same seed);
+//! 4. the seed is drawn from the round's drand round in the beacon store (Rust
+//!    computes the same seed);
 //!    each validator reruns the recipe for its assigned reveals, commits and
 //!    reveals a verdict; validators with no task stand by for a dispute panel;
 //! 5. the shard is finalized, the challenge window passes with no dispute, the
@@ -77,6 +78,7 @@ use onyx_api::x402::{
 };
 use onyx_api::{router, ApiConfig, ApiState, Payments};
 use onyx_btc_schema::{BalanceParams, EntityBase, EntityFlowRow};
+use onyx_coordinator::beacon;
 use onyx_coordinator::cas::{Cas, CasExt, Kind, MemCas};
 use onyx_coordinator::dispute::DisputeConfig;
 use onyx_coordinator::keyfile::ReceiptKey;
@@ -86,7 +88,10 @@ use onyx_coordinator::observe::{
 };
 use onyx_coordinator::revenue::{split, Recipients, RevenueSplit};
 use onyx_coordinator::round::{round_tag, RoundConfig};
-use onyx_coordinator::validate::{assigned, canary_commit, sample_seed, ValidationConfig, Verdict};
+use onyx_coordinator::timelock::{BeaconSource, DrandHttp};
+use onyx_coordinator::validate::{
+    assigned, canary_commit, sample_seed, ValidationConfig, Verdict, MIN_VERDICT_WINDOW,
+};
 use onyx_core::onchain::{metric_key, runtime_bytes, MetricKind, ShardPreimage};
 use onyx_core::{
     evm_ledger_id, keccak256, Hash32, LabelSetRef, MetricId, ProofLevel, Registry, RuntimeProfile,
@@ -1025,6 +1030,40 @@ impl Chain {
         ])?)
     }
 
+    /// Milliseconds a block over the last 1,000 blocks (at least 1): the
+    /// chain's pace, which the contracts cannot read (ADR-0068, review 3).
+    fn block_ms(&self) -> Res<u64> {
+        let head = self.block()?;
+        if head <= 1_000 {
+            return Ok(2_000);
+        }
+        let at = |n: u64| -> Res<u64> {
+            Ok(self
+                .run(&[
+                    "block".into(),
+                    n.to_string(),
+                    "--field".into(),
+                    "timestamp".into(),
+                ])?
+                .trim()
+                .parse()?)
+        };
+        Ok(at(head)?.saturating_sub(at(head - 1_000)?).max(1))
+    }
+
+    /// The head block's time (unix seconds): the clock the contracts read.
+    fn time(&self) -> Res<u64> {
+        Ok(self
+            .run(&[
+                "block".into(),
+                "latest".into(),
+                "--field".into(),
+                "timestamp".into(),
+            ])?
+            .trim()
+            .parse()?)
+    }
+
     /// Make the next transaction land in block `target` or later: mine
     /// empty blocks on an anvil, wait for real ones elsewhere.
     fn reach(&self, target: u64) -> Res<()> {
@@ -1266,7 +1305,7 @@ fn cfg_tuple(c: &RoundConfig) -> String {
         c.min_bond,
         hx(&c.validator_set_root),
         hx(&c.canary_commit),
-        c.beacon_height,
+        c.beacon_round,
         v.verdict_commit_close,
         v.verdict_reveal_close,
         v.canary_open_close,
@@ -1289,6 +1328,11 @@ fn cfg_tuple(c: &RoundConfig) -> String {
     )
 }
 
+/// Seconds from `openRound` to the round's drand round: above the contract's
+/// least delay (600) and its reveal margin (300) with room for the reveals.
+const BEACON_DELAY: u64 = 1_200;
+/// anvil's own chain id: the only chain with the settable beacon store.
+const LOCAL_CHAIN_ID: u64 = 31_337;
 const OPEN_ROUND: &str = "openRound(uint64,(uint64,uint64,uint128,bytes32,bytes32,uint64,(uint64,uint64,uint64,uint64,uint64,uint128,uint128,uint128,uint128,uint64),(uint64,uint128,uint32,uint64,uint64,uint64,uint32,uint128,uint128)),bytes32[],(bytes32,bytes32,bytes32)[])";
 const REVEAL: &str =
     "reveal(uint64,bytes32,address,(bytes32,uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32),bytes32)";
@@ -1299,22 +1343,37 @@ const FINALIZED: u8 = 3;
 
 /// Round timing relative to `base` (the block before `openRound`), and the
 /// economics, in mock USDC units. Every window passes `roundConfigValid`.
-fn round_cfg(base: u64, canary_salt: &Hash32) -> Res<RoundConfig> {
+/// `now` is the chain's clock: the sampling beacon is the first drand round
+/// due `BEACON_DELAY` seconds or more after it (ADR-0068).
+///
+/// A local chain's clock is set by the run, so its windows stay short. On a
+/// real chain (`block_ms`: its measured milliseconds a block; Base Sepolia
+/// makes a block every 0.2 s) the drand round is due 660 s after `now`
+/// (above the contract's 600 with room for the opening transaction to land),
+/// after the reveals' margin (70 blocks and 300 s), and the verdict windows
+/// start `late` blocks later: as many blocks as 750 s take, so that the round
+/// is due before the last draw block (`beacon::windows_fit`; review 3 found
+/// a 2 s assumption here that would have voided every testnet round).
+fn round_cfg(base: u64, now: u64, block_ms: Option<u64>, canary_salt: &Hash32) -> Res<RoundConfig> {
+    let (delay, late) = match block_ms {
+        Some(ms) => (660, (750 * 1_000u64).div_ceil(ms.max(1))),
+        None => (BEACON_DELAY, 0),
+    };
     Ok(RoundConfig {
         commit_close: base + 40,
         reveal_close: base + 70,
         min_bond: BOND,
         validator_set_root: Hash32::ZERO,
         canary_commit: canary_commit(&[], canary_salt).ok_or("canary list")?,
-        beacon_height: base + 70,
+        beacon_round: beacon::round_after(now + delay),
         // Wide enough for the drawn validators sending one after another on
         // Base Sepolia (about 9 blocks each through a public node): the
         // 80-block verdict window closed after 6 of them (NS17, 2026-10-27).
         validation: ValidationConfig {
-            verdict_commit_close: base + 330,
-            verdict_reveal_close: base + 560,
-            canary_open_close: base + 560,
-            pending_close: base + 660,
+            verdict_commit_close: base + late + 330,
+            verdict_reveal_close: base + late + 560,
+            canary_open_close: base + late + 560,
+            pending_close: base + late + 660,
             rate_ppm: RATE_PPM,
             miner_reward: USDC,
             validator_fee: 50_000,
@@ -1508,6 +1567,106 @@ impl Net {
         self.chain.send(from, &st, sig, args)
     }
 
+    /// Put drand round `round` in the settlement's beacon store and return its
+    /// value (ADR-0068). A local chain (31337) has the settable store: its
+    /// clock goes to the round's due time and the run sets a value. Every
+    /// other chain, an anvil fork of one too, has the real store: the run
+    /// waits for drand to publish the round, checks the signature against
+    /// the pinned key and delivers it (anyone may; the value is public).
+    /// The beacon store's clock (ADR-0068 amendment 2, THREATS BCN-LAG-1): the
+    /// chain's time, or the due time of the newest delivered round when later.
+    fn beacon_clock(&self) -> Res<u64> {
+        let store = parse_addr(&self.chain.call(&self.st(), "beacon()(address)", &[])?)?;
+        let latest: u64 = self
+            .chain
+            .call(&store, "latestRound()(uint64)", &[])?
+            .split_whitespace()
+            .next()
+            .ok_or("latestRound: empty")?
+            .parse()?;
+        let chain_now = self.chain.time()?;
+        let clock = beacon::clock(chain_now, latest);
+        // While a delivered round leads the chain, the store must say exactly
+        // its due time (the chain's own time differs by a block between reads).
+        if clock > chain_now {
+            let read: u64 = self
+                .chain
+                .call(&store, "clock()(uint64)", &[])?
+                .split_whitespace()
+                .next()
+                .ok_or("clock: empty")?
+                .parse()?;
+            if read != clock {
+                return Err(format!(
+                    "the beacon store's clock {read} is not the Rust rule's {clock}"
+                )
+                .into());
+            }
+        }
+        Ok(clock)
+    }
+
+    fn deliver_beacon(&mut self, round: u64) -> Res<Hash32> {
+        let (coord, st) = (self.coord, self.st());
+        let store = parse_addr(&self.chain.call(&st, "beacon()(address)", &[])?)?;
+        let value = if self.chain.chain_id == LOCAL_CHAIN_ID {
+            let due = beacon::due_time(round);
+            if self.chain.time()? < due {
+                self.chain.run(&[
+                    "rpc".into(),
+                    "evm_setNextBlockTimestamp".into(),
+                    due.to_string(),
+                ])?;
+            }
+            let value = keccak256(format!("onyx demo drand round {round}").as_bytes());
+            self.chain.send(
+                &coord,
+                &store,
+                "set(uint64,bytes32)",
+                &[round.to_string(), hx(&value)],
+            )?;
+            value
+        } else {
+            let (point, value) = self.drand_round(round)?;
+            self.chain.send(
+                &coord,
+                &store,
+                "deliver(uint64,bytes)",
+                &[round.to_string(), format!("0x{}", hex::encode(point))],
+            )?;
+            value
+        };
+        let kept = parse_h32(&self.chain.call(
+            &store,
+            "randomnessOf(uint64)(bytes32)",
+            &[round.to_string()],
+        )?)?;
+        if kept != value {
+            return Err("the beacon store kept another value".into());
+        }
+        Ok(kept)
+    }
+
+    /// drand round `round` from the public relays, in the store's form, with
+    /// its randomness. Waits for a round that is not out yet (real time: a
+    /// drand round cannot be had early), at most two minutes past its time.
+    fn drand_round(&self, round: u64) -> Res<([u8; 128], Hash32)> {
+        let last = beacon::due_time(round) + 120;
+        loop {
+            match DrandHttp::default().signature(round) {
+                Ok(Some(sig)) => {
+                    return beacon::delivery(round, &sig)
+                        .ok_or_else(|| "drand: not the round's signature".into())
+                }
+                Ok(None) | Err(_) if now_unix() < last => {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Ok(None) => return Err(format!("drand round {round} is not out").into()),
+                Err(e) => return Err(format!("drand round {round}: {e}").into()),
+            }
+        }
+    }
+
     fn status(&self, round: u64, shard: &Hash32) -> Res<u8> {
         Ok(self
             .chain
@@ -1689,7 +1848,29 @@ impl Net {
                 level.number()
             );
         }
-        let mut cfg = round_cfg(self.chain.block()?, canary_salt)?;
+        // The store's clock, as the contract's time rules read it (ADR-0068 amendment 2).
+        let (base, now) = (self.chain.block()?, self.beacon_clock()?);
+        let block_ms = if self.chain.chain_id == LOCAL_CHAIN_ID {
+            None
+        } else {
+            Some(self.chain.block_ms()?)
+        };
+        let mut cfg = round_cfg(base, now, block_ms, canary_salt)?;
+        // The contract cannot tie the block windows to the drand round's time (it does not
+        // know a block's length), so the opener checks it (ADR-0068, review 2). A local chain
+        // (31337) has no block time: the run sets its clock to the round's due time itself.
+        let w = beacon::Windows {
+            reveal_close: cfg.reveal_close,
+            last_draw: cfg
+                .validation
+                .verdict_commit_close
+                .saturating_sub(MIN_VERDICT_WINDOW),
+        };
+        if let Some(ms) = block_ms {
+            if !beacon::windows_fit(base, now, ms, 60, w, cfg.beacon_round) {
+                return Err("the round's block windows do not fit its drand round".into());
+            }
+        }
         let tx = self.send_st(
             &coord,
             OPEN_ROUND,
@@ -1799,17 +1980,27 @@ impl Net {
         self.chain.reach(cfg.reveal_close)?;
         self.send_st(
             &coord,
-            "openCanaries(uint64,(bytes32,address,bytes32)[],bytes32)",
-            &[r.clone(), "[]".into(), hx(canary_salt)],
+            // THREATS L9S-2: one signature for each listed canary; this run lists none.
+            "openCanaries(uint64,(bytes32,address,bytes32)[],bytes32,bytes[])",
+            &[r.clone(), "[]".into(), hx(canary_salt), "[]".into()],
         )?;
-        self.chain.reach(cfg.beacon_height + 1)?;
+        let randomness = self.deliver_beacon(cfg.beacon_round)?;
         self.send_st(&coord, "drawSeed(uint64)", std::slice::from_ref(&r))?;
         let seed = parse_h32(&self.chain.call(
             &st,
             "seedOf(uint64)(bytes32)",
             std::slice::from_ref(&r),
         )?)?;
-        if sample_seed(tag, &self.chain.block_hash(cfg.beacon_height)?) != seed {
+        let store_seed = beacon::seed_for(
+            self.chain.chain_id,
+            &st,
+            beacon::KIND_SAMPLING,
+            &beacon::round_subject(round),
+            cfg.beacon_round,
+            &randomness,
+        )
+        .ok_or("beacon kind")?;
+        if sample_seed(tag, &store_seed) != seed {
             return Err("seed differs between Rust and the contract".into());
         }
         let shard = d.spec.shard_id();
@@ -2159,6 +2350,7 @@ fn node_manifest(
     deploy_block: u64,
     registry: Option<([u8; 20], Hash32)>,
     disputes: Option<([u8; 20], Hash32)>,
+    beacon: Option<([u8; 20], Hash32)>,
 ) -> Value {
     let mut m = json!({
         "chainId": chain_id,
@@ -2174,6 +2366,11 @@ fn node_manifest(
     if let Some((dsp, code)) = disputes {
         m["disputes"] = json!(ax(&dsp));
         m["disputesCodeHash"] = json!(hx(&code));
+    }
+    // ADR-0068, THREATS BCN-STORE-1: the beacon store, pinned by code too.
+    if let Some((store, code)) = beacon {
+        m["beaconStore"] = json!(ax(&store));
+        m["beaconStoreCodeHash"] = json!(hx(&code));
     }
     m
 }
@@ -2257,6 +2454,7 @@ fn export_node(
     settlement_code: &Hash32,
     registry: Option<([u8; 20], Hash32)>,
     disputes: Option<([u8; 20], Hash32)>,
+    beacon: Option<([u8; 20], Hash32)>,
     paid: Option<&Paid>,
 ) -> Res<()> {
     use onyx_node::catalog_file::{CatalogFile, HeldEntry, MarketEntry, Pricing, CATALOG_VERSION};
@@ -2268,6 +2466,7 @@ fn export_node(
         deploy_block,
         registry,
         disputes,
+        beacon,
     );
     if let Some(p) = paid {
         let m: Value = serde_json::from_str(&std::fs::read_to_string(
@@ -2508,6 +2707,15 @@ async fn serve_and_check(
             }
             None => None,
         };
+        // ADR-0068, BCN-STORE-1: the settlement's beacon store and its runtime code.
+        let store = parse_addr(&net.chain.call(&st, "beacon()(address)", &[])?)?;
+        let store_code = hex::decode(
+            net.chain
+                .run(&["code".into(), ax(&store)])?
+                .trim()
+                .trim_start_matches("0x"),
+        )?;
+        let beacon_pin = (store, keccak256(&store_code));
         // THREATS L2C-2: the dispute game's runtime code, as deployed by this run.
         let dsp_code = hex::decode(
             net.chain
@@ -2527,6 +2735,7 @@ async fn serve_and_check(
             &pin,
             registry,
             Some((net.dep.disputes, keccak256(&dsp_code))),
+            Some(beacon_pin),
             paid,
         )?;
     }
@@ -4181,6 +4390,15 @@ fn dispute_round(net: &mut Net) -> Res<(Vec<String>, Value)> {
         "caseOf(uint64,bytes32)(bytes32)",
         &[r.clone(), hx(&p.shard)],
     )?)?;
+    // ADR-0068 item 4: the panel is drawn from its own drand round, which somebody must
+    // deliver to the store first (anyone may; here the coordinator).
+    let panel_round: u64 = first_u128(&net.chain.call(
+        &dsp,
+        "panelBeacon(bytes32,uint32)(uint64)",
+        &[hx(&case), "0".into()],
+    )?)?
+    .try_into()?;
+    net.deliver_beacon(panel_round)?;
     net.chain
         .send(&coord, &dsp, "draw(bytes32)", &[hx(&case)])?;
     let panel = net.chain.call(
@@ -5656,16 +5874,22 @@ mod tests {
         let code = Hash32([0x22; 32]);
         let reg = ([0x33; 20], Hash32([0x44; 32]));
         let dsp = ([0x55; 20], Hash32([0x66; 32]));
-        let m = node_manifest(84_532, &st, &code, 7, Some(reg), Some(dsp));
+        let bcn = ([0x77; 20], Hash32([0x88; 32]));
+        let m = node_manifest(84_532, &st, &code, 7, Some(reg), Some(dsp), Some(bcn));
         let d = Deployment::from_json(&m, Env::Testnet, false).expect("manifest");
         assert_eq!(d.registry, Some(reg.0));
         assert_eq!(d.registry_code_hash, Some(reg.1));
         assert_eq!(d.disputes, Some(dsp), "L2C-2: the dispute game is pinned");
         assert_eq!(
+            d.beacon_store,
+            Some(bcn),
+            "BCN-STORE-1: the beacon store is pinned"
+        );
+        assert_eq!(
             (d.settlement, d.settlement_code_hash, d.deploy_block),
             (st, code, Some(7))
         );
-        let m = node_manifest(31_337, &st, &code, 7, None, None);
+        let m = node_manifest(31_337, &st, &code, 7, None, None, None);
         assert!(m.get("registry").is_none() && m.get("registryCodeHash").is_none());
         let d = Deployment::from_json(&m, Env::Dev, false).expect("manifest");
         assert_eq!((d.registry, d.registry_code_hash), (None, None));

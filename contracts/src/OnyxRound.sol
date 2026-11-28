@@ -44,7 +44,8 @@ library OnyxRound {
         uint128 minBond;
         bytes32 validatorSetRoot;
         bytes32 canaryCommit;
-        uint64 beaconHeight;
+        /// The drand round whose value seeds the sampling (ADR-0068; a block height before it).
+        uint64 beaconRound;
         ValidationConfig validation;
         DisputeConfig dispute;
     }
@@ -77,11 +78,22 @@ library OnyxRound {
     uint64 internal constant MIN_WINDOW = 20;
     uint64 internal constant MIN_VERDICT_WINDOW = MIN_WINDOW;
     uint64 internal constant MIN_DRAW_SLACK = 10;
+    /// ADR-0068: a round names a drand round due at least `MIN_BEACON_DELAY` and at most
+    /// `MAX_BEACON_DELAY` seconds after it opens (not yet public; not so far that the round can
+    /// only be voided), and takes no reveal within `BEACON_MARGIN` seconds of that time (the
+    /// chain's clock and drand's may differ).
+    uint64 internal constant MIN_BEACON_DELAY = 600;
+    uint64 internal constant MAX_BEACON_DELAY = 7 days;
+    uint64 internal constant BEACON_MARGIN = 300;
     uint64 internal constant MIN_PENDING_GAP = 100;
     uint64 internal constant MAX_ROUND_SPAN = 100_000;
     uint64 internal constant MAX_DISPUTE_TAIL = 100_000;
-    /// Blocks in which a dispute panel can be drawn from its beacon (`blockhash` reach).
-    uint64 internal constant DRAW_WINDOW = 256;
+    /// Blocks in which a dispute panel can be drawn after its request. It held the 256 blocks
+    /// `blockhash` reaches; with the drand beacon (ADR-0068 item 4) it must outlast the panel's
+    /// beacon delay on the fastest chain in use: Base Sepolia makes a block every 0.2 s
+    /// (measured 2026-10-27, 2026-11-01 and 2026-11-28), so 4,096 blocks are about 819 s there
+    /// and about 2.3 hours at 2 s blocks (review 3, finding A1).
+    uint64 internal constant DRAW_WINDOW = 4_096;
 
     /// The round checks of `OnyxSettlement.openRound` at block `nowBlock` (linked, so its code
     /// stays out of the settlement runtime): every phase at least `MIN_WINDOW` blocks and the
@@ -91,17 +103,19 @@ library OnyxRound {
     /// `Round::open` and `validators_deterred` (M6-F3); dispute settings as Rust's
     /// `DisputeConfig::is_valid` (M5-L46-F3); a dispute tail of at most `MAX_DISPUTE_TAIL`; a
     /// wrong-verdict slash of at least the first panel's fees (L24-F6).
-    function roundConfigValid(RoundConfig calldata c, uint256 nowBlock)
-        external
-        pure
-        returns (bool)
-    {
+    function roundConfigValid(
+        RoundConfig calldata c,
+        uint256 nowBlock,
+        uint256 nowTime,
+        uint256 beaconDue
+    ) external pure returns (bool) {
         ValidationConfig calldata v = c.validation;
         uint256 ppm = PPM;
         return nowBlock + MIN_WINDOW <= c.commitClose
             && uint256(c.commitClose) + MIN_WINDOW <= c.revealClose
-            && c.revealClose <= c.beaconHeight
-            && uint256(c.beaconHeight) + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= v.verdictCommitClose
+            // ADR-0068: the drand round is not public yet and not far away, in the chain's time.
+            && beaconDue >= nowTime + MIN_BEACON_DELAY && beaconDue <= nowTime + MAX_BEACON_DELAY
+            && uint256(c.revealClose) + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= v.verdictCommitClose
             && uint256(v.verdictCommitClose) + MIN_WINDOW <= v.verdictRevealClose
             && v.verdictRevealClose <= v.canaryOpenClose
             && uint256(v.canaryOpenClose) + MIN_PENDING_GAP <= v.pendingClose
@@ -134,7 +148,7 @@ library OnyxRound {
 
     /// Blocks after `pendingClose` during which a dispute of the round can still run
     /// (ADR-0024 item 3): the latest challenge starts `challengeWindow` after a settlement
-    /// before `pendingClose`; each panel level takes at most the 256-block draw window plus its
+    /// before `pendingClose`; each panel level takes at most the `DRAW_WINDOW` draw window plus its
     /// commit, reveal and appeal windows; then the coordinator has `challengeWindow` to post
     /// the rerun; then `SETTLE_MARGIN` blocks to judge it (M6-L2-F4). uint256, so it cannot
     /// wrap; the contract caps it (`MAX_DISPUTE_TAIL`).
@@ -172,7 +186,7 @@ library OnyxRound {
         return keccak256(abi.encodePacked("onyx-ledger-evm-v1", chainId, settlement));
     }
 
-    /// keccak256("onyx-round-v4" || domain || 0x00 || ledger id || id || commit_close ||
+    /// keccak256("onyx-round-v5" || domain || 0x00 || ledger id || id || commit_close ||
     /// reveal_close || min_bond || validator_set_root || canary_commit || beacon_height ||
     /// validation fields || dispute fields || shard ids ascending). `shards` must be strictly
     /// ascending. v4 adds the M5 dispute fields (Rust `round_tag`).
@@ -184,7 +198,7 @@ library OnyxRound {
         bytes32[] memory shards
     ) public pure returns (bytes32) {
         bytes memory head = abi.encodePacked(
-            "onyx-round-v4",
+            "onyx-round-v5",
             bytes(domain),
             bytes1(0),
             ledger,
@@ -194,7 +208,7 @@ library OnyxRound {
             c.minBond,
             c.validatorSetRoot,
             c.canaryCommit,
-            c.beaconHeight
+            c.beaconRound
         );
         ValidationConfig memory v = c.validation;
         bytes memory val = abi.encodePacked(
@@ -329,8 +343,9 @@ library OnyxRound {
     }
 
     /// Sampling seed for the chain (ADR-0022): keccak256("onyx-seed-evm-v1" || round tag ||
-    /// blockhash(beacon_height)). The tag already covers validator set and shards; the beacon
-    /// is fixed only after reveals close.
+    /// beacon). The beacon is the beacon store's seed for the round's drand round (ADR-0068).
+    /// The tag already covers validator set and shards; no reveal is taken within
+    /// `BEACON_MARGIN` seconds of the drand round's time, so the reveals are fixed first.
     function seed(bytes32 tag, bytes32 beacon) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked("onyx-seed-evm-v1", tag, beacon));
     }

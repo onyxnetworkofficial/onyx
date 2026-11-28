@@ -55,6 +55,22 @@ library OnyxBeacon {
     /// `verify` was called with less than `MIN_GAS`.
     error BeaconGas();
 
+    /// @notice When drand makes round `round` (unix seconds): round 1 at genesis, one each period.
+    function dueTime(uint64 round) internal pure returns (uint64) {
+        if (round == 0) return GENESIS_TIME;
+        return GENESIS_TIME + (round - 1) * PERIOD;
+    }
+
+    /// @notice The chain's clock, or `dueTime(latest)` when that is later (ADR-0068 amendment 2,
+    /// THREATS BCN-LAG-1): `latest` is a round whose value was delivered, so real time has
+    /// reached its due time. With none delivered (0), the chain's clock.
+    function clock(uint64 latest) internal view returns (uint64) {
+        uint64 t = uint64(block.timestamp);
+        if (latest == 0) return t;
+        uint64 d = dueTime(latest);
+        return d > t ? d : t;
+    }
+
     /// @notice The first drand round whose value does not exist before `time` (unix seconds).
     function roundAfter(uint64 time) internal pure returns (uint64) {
         if (time < GENESIS_TIME) return 1;

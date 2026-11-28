@@ -100,7 +100,7 @@ pub(crate) const CFG: RoundConfig = RoundConfig {
     min_bond: 1_000,
     validator_set_root: Hash32([0; 32]),
     canary_commit: Hash32([0; 32]),
-    beacon_height: 201,
+    beacon_round: 201,
     validation: ValidationConfig {
         verdict_commit_close: 300,
         verdict_reveal_close: 400,

@@ -57,6 +57,14 @@ use sha2::{Digest, Sha256};
 /// with the G2 tag; that is another scheme, not supported here.
 pub const QUICKNET_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
 
+/// Bytes of a G1 point in the form the EIP-2537 precompiles take.
+pub const PRECOMPILE_G1_LEN: usize = 128;
+
+/// drand's randomness of a round: SHA-256 of the round's 48-byte signature.
+pub fn randomness(signature: &[u8]) -> [u8; 32] {
+    Sha256::digest(signature).into()
+}
+
 /// drand quicknet's chain hash (api.drand.sh, read 2026-10-17).
 pub const QUICKNET_CHAIN_HASH: [u8; 32] = [
     0x52, 0xdb, 0x9b, 0xa7, 0x0e, 0x0c, 0xc0, 0xf6, 0xea, 0xf7, 0x80, 0x3d, 0xd0, 0x74, 0x47, 0xa1,
@@ -178,6 +186,23 @@ impl BeaconKey {
         } else {
             Err(Error::WrongSignature)
         }
+    }
+
+    /// `signature` (drand's 48 compressed bytes) as the 128-byte G1 point the
+    /// EIP-2537 precompiles take (`x ‖ y`, each 48-byte coordinate after 16
+    /// zero bytes): the form `OnyxBeaconStore.deliver` reads (ADR-0068). Only
+    /// for this chain's signature of `round`; any other bytes are an error, so
+    /// a caller never pays gas to deliver a point the contract refuses.
+    pub fn precompile_signature(
+        &self,
+        round: u64,
+        signature: &[u8],
+    ) -> Result<[u8; PRECOMPILE_G1_LEN], Error> {
+        let point = self.check_signature(round, signature)?.serialize();
+        let mut out = [0u8; PRECOMPILE_G1_LEN];
+        out[16..64].copy_from_slice(&point[..48]);
+        out[80..].copy_from_slice(&point[48..]);
+        Ok(out)
     }
 
     /// Lock `msg` to `round` with the randomness `sigma`. Deterministic; needs

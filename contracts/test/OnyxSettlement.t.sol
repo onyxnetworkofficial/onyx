@@ -5,6 +5,9 @@ import {Test, stdStorage, StdStorage} from "forge-std/Test.sol";
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxSettlement, IERC20Min} from "../src/OnyxSettlement.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
+import {OnyxBeacon} from "../src/OnyxBeacon.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
+import {OnyxDevBeaconStore} from "../src/OnyxDevBeaconStore.sol";
 import {OnyxDisputes} from "../src/OnyxDisputes.sol";
 import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxMerkle} from "../src/OnyxMerkle.sol";
@@ -19,6 +22,10 @@ abstract contract OnyxSettlementFixture is Test {
     MockUSDC internal usdc;
     OnyxSettlement internal st;
     OnyxDisputes internal dsp;
+    /// ADR-0068: the local chain's beacon store, and the drand round the fixture's rounds name
+    /// (its value is set in `setUp`, so `drawSeed` works wherever a test calls it).
+    OnyxDevBeaconStore internal beacons;
+    uint64 internal beaconRound;
 
     uint256[3] internal vKeys = [uint256(0xA11), 0xA12, 0xA13];
     address[3] internal vals;
@@ -69,6 +76,11 @@ abstract contract OnyxSettlementFixture is Test {
     function setUp() public {
         usdc = new MockUSDC();
         dsp = new OnyxDisputes();
+        // A clock after drand's first round; the round named is due 15 minutes from now.
+        vm.warp(1_800_000_000);
+        beacons = new OnyxDevBeaconStore();
+        beaconRound = OnyxBeacon.roundAfter(uint64(block.timestamp) + 900);
+        beacons.set(beaconRound, keccak256("a drand value"));
         st = new OnyxSettlement(
             IERC20Min(address(usdc)),
             address(this),
@@ -77,7 +89,8 @@ abstract contract OnyxSettlementFixture is Test {
             50,
             1_000,
             1_000,
-            500
+            500,
+            IOnyxBeaconStore(address(beacons))
         );
         dsp.bind(sx());
         for (uint256 i = 0; i < 3; i++) {
@@ -174,7 +187,7 @@ abstract contract OnyxSettlementFixture is Test {
         c.minBond = BOND;
         c.validatorSetRoot = OnyxRound.validatorSetRoot(members, bonds);
         c.canaryCommit = OnyxRound.canaryCommit(none, CANARY_SALT);
-        c.beaconHeight = base + 201;
+        c.beaconRound = beaconRound;
         c.validation = OnyxRound.ValidationConfig({
             verdictCommitClose: base + 300,
             verdictRevealClose: base + 400,
@@ -199,6 +212,14 @@ abstract contract OnyxSettlementFixture is Test {
             panelFee: 10,
             panelSlash: 500
         });
+    }
+
+    /// ADR-0068 item 4: the level's drand round in the local store (each round once).
+    function _deliverPanel(bytes32 id, uint32 lv) internal {
+        uint64 pr = dsp.panelBeacon(id, lv);
+        if (beacons.randomnessOf(pr) == bytes32(0)) {
+            beacons.set(pr, keccak256(abi.encode("a panel drand value", pr)));
+        }
     }
 
     function _open() internal {
@@ -255,16 +276,32 @@ abstract contract OnyxSettlementFixture is Test {
         _reveal(m1, SALT1, fields.root);
         _reveal(m2, SALT2, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
     }
 
-    /// M6-G4: the drawn seed is keccak256("onyx-seed-evm-v1" || round tag ||
-    /// blockhash(beaconHeight)), the form the Rust coordinator now uses (`sample_seed`).
-    function test_DrawnSeedIsTagAndBlockhash() public {
+    /// Review 3, A5: the settlement refuses a beacon store address with no code.
+    function test_ADR0068_ASettlementNeedsABeaconStore() public {
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        new OnyxSettlement(
+            IERC20Min(address(usdc)),
+            address(this),
+            address(dsp),
+            "onyx.devnet",
+            50,
+            1_000,
+            1_000,
+            500,
+            IOnyxBeaconStore(address(0))
+        );
+    }
+
+    /// M6-G4, ADR-0068: the drawn seed is keccak256("onyx-seed-evm-v1" || round tag || the
+    /// store's seed for this chain, this contract, the sampling draw and this round).
+    function test_DrawnSeedIsTagAndTheBeaconStoresSeed() public {
         _toVerdicts();
-        bytes32 want =
-            keccak256(abi.encodePacked("onyx-seed-evm-v1", st.roundTag(ID), blockhash(base + 201)));
-        assertTrue(blockhash(base + 201) != bytes32(0), "beacon block is recent");
+        bytes32 fromStore =
+            beacons.seedFor(beaconRound, address(st), "sampling", bytes32(uint256(ID)));
+        bytes32 want = keccak256(abi.encodePacked("onyx-seed-evm-v1", st.roundTag(ID), fromStore));
         assertEq(st.seedOf(ID), want);
     }
 
@@ -490,7 +527,7 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         _agreeOn(m1);
         _openNoCanaries();
         uint256 burnedBefore = st.burned();
@@ -502,11 +539,202 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
 
     // ------------------------------------------------------------------ beacon
 
-    function test_SeedCannotBeDrawnBeforeTheBeaconBlock() public {
-        _open();
+    /// ADR-0068: no seed before somebody delivered the round's drand value to the store; with
+    /// it, anyone draws.
+    function test_SeedCannotBeDrawnBeforeTheRoundIsDelivered() public {
+        OnyxRound.RoundConfig memory c = _cfg();
+        c.beaconRound = beaconRound + 1;
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = shard;
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        st.openRound(ID, c, ids, inits);
         vm.roll(base + 201);
+        vm.expectRevert(OnyxDevBeaconStore.NotTheRound.selector);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        beacons.set(beaconRound + 1, keccak256("the next value"));
+        vm.prank(address(0xD0E));
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        assertTrue(st.seedOf(ID) != bytes32(0));
+    }
+
+    /// ADR-0068: a round names a drand round that is not public yet and not far away, and takes
+    /// no reveal once that value can exist by the chain's clock or once the seed is drawn.
+    function test_ADR0068_TheBeaconRoundIsBoundedAndClosesTheReveals() public {
+        OnyxRound.RoundConfig memory c = _cfg();
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = shard;
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        // Due in under 10 minutes (it may be public before the reveals end), or over 7 days.
+        c.beaconRound = OnyxBeacon.roundAfter(uint64(block.timestamp) + 590);
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        c.beaconRound = OnyxBeacon.roundAfter(uint64(block.timestamp) + 7 days + 10);
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        c.beaconRound = beaconRound;
+        st.openRound(ID, c, ids, inits);
+        _commit(mk1, m1, SALT1, fields.root);
+        _commit(mk2, m2, SALT2, fields.root);
+        vm.roll(base + 100);
+        _reveal(m1, SALT1, fields.root);
+        // Five minutes before the value is due: the reveal window is shut, whatever the block.
+        vm.warp(beacons.dueTime(beaconRound) - 300);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
-        st.drawSeed(ID);
+        st.reveal(ID, shard, m2, fields, SALT2);
+    }
+
+    /// ADR-0068 (review 2, finding 1): once the reveals are shut by the drand round's time or by
+    /// the seed, a commit is refused too: it could never be revealed and its bond would burn.
+    function test_ADR0068_NoCommitOnceTheRevealsAreShut() public {
+        _open();
+        _commit(mk1, m1, SALT1, fields.root);
+        // One second before the margin: still open.
+        vm.warp(beacons.dueTime(beaconRound) - 301);
+        _commit(mk2, m2, SALT2, fields.root);
+        vm.warp(beacons.dueTime(beaconRound) - 300);
+        bytes32 h = _commitHash(address(0xBEEF), SALT1, fields.root);
+        bytes memory sig = _sign(mk1, h, BOND);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        st.commit(ID, shard, address(0xBEEF), h, BOND, sig);
+    }
+
+    /// ADR-0068 (review 2): a seed drawn before the block `revealClose` shuts the reveals and
+    /// the commits itself, so nobody reveals or commits with the seed in hand.
+    function test_ADR0068_ADrawnSeedShutsRevealsAndCommits() public {
+        _open();
+        _commit(mk1, m1, SALT1, fields.root);
+        _commit(mk2, m2, SALT2, fields.root);
+        vm.roll(base + 50);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        bytes32 h = _commitHash(address(0xBEEF), SALT1, fields.root);
+        bytes memory sig = _sign(mk1, h, BOND);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        st.commit(ID, shard, address(0xBEEF), h, BOND, sig);
+        vm.roll(base + 100);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        st.reveal(ID, shard, m1, fields, SALT1);
+    }
+
+    /// ADR-0068 (review 2, finding 2): a coordinator that names a drand round still not due
+    /// when the draw window ends made the round undrawable: the void costs it one
+    /// `canarySlash`. A round that was due and that nobody delivered costs nobody anything.
+    function test_ADR0068_AnUndrawableRoundCostsTheCoordinator() public {
+        uint128 bondBefore = st.coordinatorBond();
+        uint256 burnedBefore = st.burned();
+        _open();
+        vm.roll(base + 300 - st.MIN_VERDICT_WINDOW() + 1);
+        vm.warp(beacons.dueTime(beaconRound) - 1);
+        vm.expectEmit(true, false, false, true, address(st));
+        emit OnyxLedger.BeaconNotDue(ID, st.canarySlash());
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        assertEq(st.coordinatorBond(), bondBefore - st.canarySlash(), "one canary slash");
+        assertEq(st.burned(), burnedBefore + st.canarySlash(), "burned, paid to nobody");
+        sx().refundVoidedShard(ID, shard);
+        assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Voided));
+    }
+
+    function test_ADR0068_ARoundThatWasDueAndNotDrawnCostsNobody() public {
+        uint128 bondBefore = st.coordinatorBond();
+        _open();
+        vm.roll(base + 300 - st.MIN_VERDICT_WINDOW() + 1);
+        vm.warp(beacons.dueTime(beaconRound));
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        assertEq(st.coordinatorBond(), bondBefore, "anyone could have drawn it");
+        sx().refundVoidedShard(ID, shard);
+        assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Voided));
+    }
+
+    /// ADR-0068 amendment 2 (THREATS BCN-LAG-1): the chain's own clock lags real time (here by
+    /// the round's whole delay), so by it alone the commits and reveals would stay open while
+    /// the round's drand value may already be public. A delivered fresh round moves the store's
+    /// clock, and the rules read that clock.
+    function test_BCN_LAG_1_AFreshRoundShutsCommitsAndRevealsOnALaggingChain() public {
+        _open();
+        _commit(mk1, m1, SALT1, fields.root);
+        uint64 due = beacons.dueTime(beaconRound);
+        // A delivered round 303 s before the round's: still open.
+        beacons.tick(beaconRound - 101);
+        assertEq(beacons.clock(), due - 303);
+        _commit(mk2, m2, SALT2, fields.root);
+        // 300 s before: shut, although the chain's clock is 15 minutes short of the margin.
+        beacons.tick(beaconRound - 100);
+        assertLt(block.timestamp + OnyxRound.BEACON_MARGIN + 600, due, "the chain says open");
+        bytes32 h = _commitHash(address(0xBEEF), SALT1, fields.root);
+        bytes memory sig = _sign(mk1, h, BOND);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        st.commit(ID, shard, address(0xBEEF), h, BOND, sig);
+        vm.roll(base + 100);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        st.reveal(ID, shard, m1, fields, SALT1);
+    }
+
+    /// ADR-0068 amendment 2 (BCN-LAG-1): a coordinator cannot name a drand round that is public
+    /// by the store's clock, however far the chain's own clock lags; one far enough ahead of the
+    /// store's clock is taken.
+    function test_BCN_LAG_1_ARoundAlreadyPublicByTheStoreClockIsRefused() public {
+        OnyxRound.RoundConfig memory c = _cfg();
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = shard;
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        beacons.tick(beaconRound);
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        c.beaconRound = OnyxBeacon.roundAfter(beacons.clock() + 900);
+        st.openRound(ID, c, ids, inits);
+    }
+
+    /// ADR-0068 amendment 2 (BCN-LAG-1): on a lagging chain, a delivered round at the round's
+    /// own drand round shows it was due: the void costs the coordinator nothing.
+    function test_BCN_LAG_1_ALaggingChainDoesNotSlashForADueRound() public {
+        uint128 bondBefore = st.coordinatorBond();
+        _open();
+        vm.roll(base + 300 - st.MIN_VERDICT_WINDOW() + 1);
+        vm.warp(beacons.dueTime(beaconRound) - 1);
+        beacons.tick(beaconRound);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
+        assertEq(st.coordinatorBond(), bondBefore, "it was due by the store's clock");
+        sx().refundVoidedShard(ID, shard);
+        assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Voided));
+    }
+
+    /// ADR-0068: the exact edges of the drand round's time, and a round number past any time.
+    function test_ADR0068_TheEdgesOfTheBeaconTime() public {
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = shard;
+        OnyxLedger.ShardInit[] memory inits = new OnyxLedger.ShardInit[](1);
+        inits[0] = OnyxLedger.ShardInit(
+            OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
+        );
+        OnyxRound.RoundConfig memory c = _cfg();
+        // A time whose drand round is due exactly then: 600 s passes, one round sooner fails.
+        uint64 first = OnyxBeacon.roundAfter(uint64(block.timestamp) + 600);
+        vm.warp(beacons.dueTime(first) - 600);
+        c.beaconRound = first - 1;
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        uint64 last = first + (7 days - 600) / 3;
+        assertEq(beacons.dueTime(last), block.timestamp + 7 days);
+        c.beaconRound = last + 1;
+        vm.expectRevert(OnyxLedger.BadConfig.selector);
+        st.openRound(ID, c, ids, inits);
+        c.beaconRound = type(uint64).max;
+        vm.expectRevert();
+        st.openRound(ID, c, ids, inits);
+        uint256 snap = vm.snapshotState();
+        c.beaconRound = last;
+        st.openRound(ID, c, ids, inits);
+        vm.revertToState(snap);
+        c.beaconRound = first;
+        st.openRound(ID, c, ids, inits);
     }
 
     function test_MissedBeaconWindowVoidsTheRoundAndReturnsEverything() public {
@@ -515,8 +743,9 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
         _commit(mk1, m1, SALT1, fields.root);
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
-        vm.roll(base + 201 + 257);
-        st.drawSeed(ID);
+        // Too late for a real verdict window (verdicts close at base + 300): the round is voided.
+        vm.roll(base + 300 - st.MIN_VERDICT_WINDOW() + 1);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertEq(st.rewardPool(), poolBefore, "budget back at once");
         assertEq(st.balanceOf(m1), 0, "bonds come back per shard (M6-F7)");
         sx().refundVoidedShard(ID, shard);
@@ -677,6 +906,7 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
         // No seed was drawn and the beacon lapsed: the round is voided, nobody is slashed,
         // and it owes no canary list any more.
         vm.roll(base + 500);
+        vm.warp(beacons.dueTime(beaconRound)); // the round was due: no seed, no slash
         sx().missCanaryDeadline(ID + 1);
         assertEq(st.canaryRoundsOpen(), 3);
         assertEq(st.coordinatorBond(), 2_000);
@@ -714,17 +944,17 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
 
     function test_UnbondingWaitsForDelayAndRoundLock() public {
         // Locks every member until pendingClose + dispute tail (ADR-0024 item 3): 600 + 2 x 200
-        // + 2 x (256 + 50 + 50 + 50) + SETTLE_MARGIN 64 = base + 1876.
+        // + 2 x (DRAW_WINDOW 4,096 + 50 + 50 + 50) + SETTLE_MARGIN 64 = base + 9,556.
         _open();
         vm.prank(vals[0]);
         sx().requestUnbond();
         (,, uint64 unbondAt,) = st.validators(vals[0]);
-        assertEq(unbondAt, base + 1876, "round lock beats the 50-block delay");
-        vm.roll(base + 1875);
+        assertEq(unbondAt, base + 9556, "round lock beats the 50-block delay");
+        vm.roll(base + 9555);
         vm.prank(vals[0]);
         vm.expectRevert(OnyxLedger.Locked.selector);
         sx().withdrawStake();
-        vm.roll(base + 1876);
+        vm.roll(base + 9556);
         vm.prank(vals[0]);
         sx().withdrawStake();
         assertEq(st.balanceOf(vals[0]), STAKE);
@@ -798,7 +1028,15 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
     function test_WithdrawCannotBeReentered() public {
         ReentrantToken bad = new ReentrantToken();
         OnyxSettlement s2 = new OnyxSettlement(
-            IERC20Min(address(bad)), address(this), address(0), "onyx.devnet", 50, 1, 1, 1
+            IERC20Min(address(bad)),
+            address(this),
+            address(0),
+            "onyx.devnet",
+            50,
+            1,
+            1,
+            1,
+            IOnyxBeaconStore(address(beacons))
         );
         address v = address(0x1234);
         bad.mint(v, 100);

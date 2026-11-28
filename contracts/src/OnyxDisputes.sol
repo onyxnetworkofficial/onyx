@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.24;
 
+import {OnyxBeacon} from "./OnyxBeacon.sol";
 import {OnyxRound} from "./OnyxRound.sol";
 import {OnyxLedger} from "./OnyxLedger.sol";
 import {OnyxSettlementExt} from "./OnyxSettlementExt.sol";
@@ -38,10 +39,13 @@ contract OnyxDisputes {
         uint128 bond;
         /// The root an appellant backs (unused on level 0).
         bytes32 backed;
-        /// The beacon block: the panel is drawn from `blockhash(anchor)`.
+        /// The block that asked for this panel (the draw window counts from it).
         uint64 anchor;
         /// Block the panel was drawn (0 = not yet).
         uint64 drawnAt;
+        /// The drand round the panel is drawn from (ADR-0068): the first one due
+        /// `PANEL_BEACON_DELAY` seconds or more after the request, set by the contract.
+        uint64 beaconRound;
         uint32 size;
         address[] members;
         /// The root with the most reveals so far and its count (`revealVote`), so `resolve`
@@ -109,8 +113,15 @@ contract OnyxDisputes {
     /// settlement's address (ADR-0024 item 1).
     OnyxSettlementExt public settlement;
     address internal immutable _deployer;
-    /// `blockhash` covers only the 256 most recent blocks; a panel is drawn within them.
+    /// A panel is drawn within this many blocks of its request, or the case goes to the
+    /// coordinator's rerun (the dispute tail in `OnyxRound` counts it per level).
     uint64 public constant DRAW_WINDOW = OnyxRound.DRAW_WINDOW;
+    /// ADR-0068 item 4: a panel's drand round is the first one due this many seconds or more
+    /// after the request, chosen by the contract, so nobody who asks for a panel knows it yet.
+    /// The settlement's reveal margin (`OnyxRound.BEACON_MARGIN`), so the clock-lag limit of
+    /// THREATS BCN-LAG-1 is the same here (review 3, finding A2). At 0.2 s blocks it is due
+    /// about 1,500 blocks after the request, inside `DRAW_WINDOW` (4,096, about 819 s).
+    uint64 public constant PANEL_BEACON_DELAY = OnyxRound.BEACON_MARGIN;
     /// Blocks after a decision that a challenger whose claim is not revealed yet can still
     /// reveal it before anyone may judge the case, so a `resolve` front-run cannot turn an
     /// Overturned into a Corrected (M6-L3-F2). Fits inside `SETTLE_MARGIN` (64).
@@ -233,6 +244,7 @@ contract OnyxDisputes {
         Level storage l = _cases[caseId].levels[0];
         l.bond = d.minChallengeBond;
         l.anchor = uint64(block.number);
+        l.beaconRound = _panelRound();
         l.size = d.panelSize;
         settlement.dBegin(round, shard);
     }
@@ -255,6 +267,7 @@ contract OnyxDisputes {
         l.funder = msg.sender;
         l.bond = bond;
         l.anchor = uint64(block.number);
+        l.beaconRound = _panelRound();
         l.size = d.panelSize;
         excluded[caseId][msg.sender] = true;
         settlement.dBegin(round, shard);
@@ -302,9 +315,10 @@ contract OnyxDisputes {
 
     // ------------------------------------------------------------------ panels
 
-    /// @notice Draw the current level's panel from `blockhash(anchor)` (anyone, from
-    /// `anchor + 1`). Exactly `size` members or none; too few candidates or a lapsed beacon
-    /// sends the case to the coordinator's rerun (no revert, M5-L49-F3).
+    /// @notice Draw the current level's panel from its drand round in the settlement's beacon
+    /// store (anyone, once somebody delivered that round; ADR-0068 item 4). Exactly `size`
+    /// members or none; too few candidates, or no draw within `DRAW_WINDOW` blocks of the
+    /// request, sends the case to the coordinator's rerun (no revert, M5-L49-F3).
     function draw(bytes32 caseId) external {
         Case storage c = _cases[caseId];
         if (c.state != State.Open) revert WrongPhase();
@@ -315,7 +329,11 @@ contract OnyxDisputes {
             _toRerun(caseId, c);
             return;
         }
-        address[] memory chosen = _choose(caseId, c, lv, l.size, blockhash(l.anchor));
+        // Reverts until the round is delivered: one value per round, so the caller chooses
+        // nothing; bound to this contract, the case and the level.
+        bytes32 beacon = settlement.beacon()
+            .seedFor(l.beaconRound, address(this), "panel", keccak256(abi.encode(caseId, lv)));
+        address[] memory chosen = _choose(caseId, c, lv, l.size, beacon);
         if (chosen.length == 0) {
             _toRerun(caseId, c);
             return;
@@ -349,7 +367,8 @@ contract OnyxDisputes {
             if (excluded[caseId][v]) continue;
             if (settlement.commitOf(c.round, c.shard, v).revealed) continue;
             if (settlement.tallyOf(c.round, c.shard, v).committed > 0) continue;
-            (uint128 stake,,,) = settlement.validators(v);
+            // Stake in place at the panel's request block only (THREATS BCN-SEAT-1).
+            uint128 stake = settlement.panelStakeOf(v, c.levels[lv].anchor);
             if (uint256(stake) < exposure[v] + slash) continue;
             cand[n++] = v;
         }
@@ -440,6 +459,7 @@ contract OnyxDisputes {
         nl.bond = bond;
         nl.backed = backed;
         nl.anchor = uint64(block.number);
+        nl.beaconRound = _panelRound();
         nl.size = next;
         excluded[caseId][msg.sender] = true;
         emit Appealed(caseId, lv, msg.sender, backed);
@@ -853,6 +873,16 @@ contract OnyxDisputes {
     {
         Case storage c = _cases[caseId];
         return (c.round, c.shard, c.kind, c.state, c.decided, c.rerunDeadline, c.levels.length);
+    }
+
+    /// The drand round level `level` of `caseId` is drawn from (ADR-0068 item 4).
+    function panelBeacon(bytes32 caseId, uint32 level) external view returns (uint64) {
+        return _cases[caseId].levels[level].beaconRound;
+    }
+
+    /// The first drand round due `PANEL_BEACON_DELAY` seconds or more from now.
+    function _panelRound() internal view returns (uint64) {
+        return OnyxBeacon.roundAfter(settlement.beacon().clock() + PANEL_BEACON_DELAY - 1);
     }
 
     function panel(bytes32 caseId, uint32 level)

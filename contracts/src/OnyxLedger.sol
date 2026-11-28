@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {OnyxRound} from "./OnyxRound.sol";
+import {IOnyxBeaconStore} from "./OnyxBeaconStore.sol";
 
 /// @notice The dispute contract's binding (ADR-0024).
 interface IDisputesBinding {
@@ -83,6 +84,8 @@ abstract contract OnyxLedger {
         bool canariesResolved;
         /// Round-level slashes (unrevealed verdict commits) applied (M6-F7).
         bool roundSettled;
+        /// When drand makes the round's value (unix seconds, fixed at `openRound`, ADR-0068).
+        uint64 beaconDue;
         bytes32 tag;
         bytes32 seed;
         uint128 budget;
@@ -162,6 +165,8 @@ abstract contract OnyxLedger {
     );
     event CanariesOpened(uint64 indexed round, uint256 count);
     event CanaryDeadlineMissed(uint64 indexed round, uint128 coordinatorSlash);
+    /// A round was voided with no seed before its drand round was due (ADR-0068).
+    event BeaconNotDue(uint64 indexed round, uint128 coordinatorSlash);
     event Finalized(uint64 indexed round, bytes32 indexed shard, bytes32 root, bytes32 binding);
     event ShardPending(uint64 indexed round, bytes32 indexed shard);
     event ShardVoided(uint64 indexed round, bytes32 indexed shard);
@@ -226,14 +231,14 @@ abstract contract OnyxLedger {
     /// is voided instead (M6-L37-F2).
     uint64 public constant MIN_VERDICT_WINDOW = OnyxRound.MIN_VERDICT_WINDOW;
     /// The seed can be drawn in at least this many blocks: `_checkConfig` requires
-    /// `beaconHeight + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= verdictCommitClose`, so the draw
-    /// blocks `beaconHeight + 1 .. verdictCommitClose - MIN_VERDICT_WINDOW` number at least
-    /// this many (M6-L44-F3). Mirrored in Rust (`onyx_coordinator::validate::MIN_DRAW_SLACK`).
+    /// `revealClose + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= verdictCommitClose`, so the draw
+    /// blocks `revealClose .. verdictCommitClose - MIN_VERDICT_WINDOW` number at least this
+    /// many once the drand round is delivered (M6-L44-F3, ADR-0068). Mirrored in Rust (`onyx_coordinator::validate::MIN_DRAW_SLACK`).
     uint64 public constant MIN_DRAW_SLACK = OnyxRound.MIN_DRAW_SLACK;
     /// Voiding starts at least this long after the canary deadline (Rust `MIN_PENDING_GAP`).
     uint64 public constant MIN_PENDING_GAP = OnyxRound.MIN_PENDING_GAP;
-    /// blockhash() only covers the 256 most recent blocks.
-    uint64 public constant BEACON_WINDOW = 256;
+    /// The store of checked drand rounds the sampling seed is read from (ADR-0068).
+    IOnyxBeaconStore public immutable beacon;
     /// Longest a round may run, from opening to `pendingClose`, in blocks (about 2.3 days at
     /// Base's 2 s blocks). Every height in the config is ordered below `pendingClose`, so this
     /// bounds them all; without it a coordinator could lock every stake ~forever (M6-L35-F1).
@@ -255,6 +260,16 @@ abstract contract OnyxLedger {
     uint32 public canaryRoundsOpen;
 
     mapping(address => Validator) public validators;
+
+    /// A validator's newest stake top-ups, summed while each comes within `DRAW_WINDOW` blocks
+    /// of the one before (THREATS BCN-SEAT-1): a panel counts only stake that was in place at
+    /// its request block, so a top-up after the panel's drand value is public buys no seat.
+    struct TopUp {
+        uint128 amount;
+        uint64 atBlock;
+    }
+
+    mapping(address => TopUp) internal _topUps;
     /// Active members in no particular order (swap-and-pop); `activeSet` sorts a copy.
     address[] internal _members;
     /// Position + 1 of an active member in `_members` (0 = not a member).
@@ -299,8 +314,12 @@ abstract contract OnyxLedger {
         uint64 unbondDelay_,
         uint128 minValidatorStake_,
         uint128 minCoordinatorBond_,
-        uint128 canarySlash_
+        uint128 canarySlash_,
+        IOnyxBeaconStore beacon_
     ) {
+        // Review 3, A5: a settlement with no beacon store could never draw a seed.
+        if (address(beacon_).code.length == 0) revert BadConfig();
+        beacon = beacon_;
         token = token_;
         coordinator = coordinator_;
         disputes = disputes_;
@@ -490,7 +509,23 @@ abstract contract OnyxLedger {
         if (canaryRoundsOpen != 0) canaryRoundsOpen--;
     }
 
+    /// The beacon store's clock (ADR-0068 amendment 2): every time rule reads it. One copy of
+    /// the call, so each rule costs a jump, not a call's bytes.
+    function _clock() internal view returns (uint64) {
+        return beacon.clock();
+    }
+
+    /// Void a round (only ever one with no seed). If its drand round is not even due yet, no
+    /// one could have drawn the seed: the coordinator chose that round, so it pays one
+    /// `canarySlash` (its bond is locked until `pendingClose`). A round that was due and that
+    /// nobody delivered costs nobody anything: anyone could have delivered it (ADR-0068).
     function _voidRound(uint64 id, Round storage r) internal {
+        if (_clock() < r.beaconDue) {
+            uint128 take = canarySlash < coordinatorBond ? canarySlash : coordinatorBond;
+            coordinatorBond -= take;
+            burned += take;
+            emit BeaconNotDue(id, take);
+        }
         r.voided = true;
         _canariesDone(r);
         rewardPool += r.budget;

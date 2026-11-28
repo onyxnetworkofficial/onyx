@@ -105,11 +105,11 @@
   "commit": {
     "bond": "1234567",
     "commitHash": "0x157c4782a4ed89fb04b705ac6b5f125f138c071e54bc84f917d9998660cba004",
-    "digest": "0x0e240fa48df6eb9d17d90faf9f9eedd993647364123c5b8b45aaecb1b5f630d4",
-    "message": "Onyx commit v1\nround: 0xa25874b182f8ec609a8e56a47e42fdd35d0d7a651d806af25048c5f1d5d8173f\nshard: 0x1d387d79f52ca4ac339a30045e49275549a5a4be66e98550689396a7201a8de3\ncommit: 0x157c4782a4ed89fb04b705ac6b5f125f138c071e54bc84f917d9998660cba004\nbond: 1234567",
+    "digest": "0xd0eabf42bbcf96972dd6362b38e99a7014cc1f62431ffb66da8200899a587219",
+    "message": "Onyx commit v1\nround: 0x6ea032ace89738eb9e91d64ccd293b7d9681716e9e433037bae24d059c6898f9\nshard: 0x1d387d79f52ca4ac339a30045e49275549a5a4be66e98550689396a7201a8de3\ncommit: 0x157c4782a4ed89fb04b705ac6b5f125f138c071e54bc84f917d9998660cba004\nbond: 1234567",
     "miner": "0xa5aacab1d72998c9b1e51ea8ea1c5a2fb85768b8",
     "shard": "0x1d387d79f52ca4ac339a30045e49275549a5a4be66e98550689396a7201a8de3",
-    "sig": "0xd0d48f07420cf34cc671b5e5b1851305f56024c7c9c37777be9ae5de0333e4a21076ba8eec0fdd952017db79e533b72f4fe5e90ae88e87910e9c6a9cb6de47151c"
+    "sig": "0x25a8a8e056cfac54211e83e40d4b1c6e06d4cdaa3f5b3c5ebc8c87c6175a64fa43eec026acf7b47bc291e33eac61692245dfbb36ceadf621caab1cf041f7f26b1b"
   },
   "disputes": {
     "appealFloor": {
@@ -654,7 +654,7 @@
     "beacon": "0xe2f7107f886d8ebb9b559c78133b581b63b3177da2b24d88e521a73aafc5fd21",
     "cfg": {
       "appealWindow": 50,
-      "beaconHeight": 201,
+      "beaconRound": 201,
       "canaryCommit": "0x262c862aa929038ed4b52e8e0208692f649a815ebb6d1e8264eed4c784222a68",
       "canaryOpenClose": 450,
       "challengeWindow": 200,
@@ -688,31 +688,31 @@
     ],
     "ratePpm": 500000,
     "round": 12,
-    "seed": "0x7c2285b4cc720bca75673910edc4f1a1a6474d71e61ae08212731ab244d05113",
+    "seed": "0x7f192d62e7c794658728a04c8d1493fa03753b448981a7a5a5731762fd5511e5",
     "shard": "0xacbcbfa203b99d9cba691cc1958b3c6563f04f8eab94db5a0402597b1ca34244",
     "shards": [
       "0xacbcbfa203b99d9cba691cc1958b3c6563f04f8eab94db5a0402597b1ca34244"
     ],
-    "tag": "0x6257a2fa93bb96fa17715a719bb818dc8b73f720a495adfaadf4d459dcd9bfb6",
+    "tag": "0xececf303e151df0d35cd9b47d8ebbf60f26a63bf2f7d91281105018516b2223f",
     "tasks": [
       [
         false,
-        true,
-        false
-      ],
-      [
         false,
-        true,
         false
       ],
       [
         true,
-        false,
+        true,
+        false
+      ],
+      [
+        true,
+        true,
         true
       ],
       [
         true,
-        false,
+        true,
         true
       ]
     ],
@@ -739,7 +739,7 @@
     "winnerIndex": 1
   },
   "round": 7,
-  "roundTag": "0xa25874b182f8ec609a8e56a47e42fdd35d0d7a651d806af25048c5f1d5d8173f",
+  "roundTag": "0x6ea032ace89738eb9e91d64ccd293b7d9681716e9e433037bae24d059c6898f9",
   "seed": "0xc0ef9d947b94f48d5b0e47e1d6988c79f582c709a75365b5ae73cb0ba70fc994",
   "seedDraw": {
     "at": [
@@ -747,10 +747,9 @@
       10,
       11,
       30,
-      256,
-      257
+      380,
+      381
     ],
-    "beaconWindow": 256,
     "minDrawSlack": 10,
     "minVerdictWindow": 20,
     "vcc": [

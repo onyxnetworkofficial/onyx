@@ -89,7 +89,19 @@ fn vectors() -> Value {
                 "round {round} verifies under the pinned key"
             );
             assert_eq!(hex::encode(Sha256::digest(&sig)), randomness);
+            assert_eq!(hex::encode(onyx_tlock::randomness(&sig)), randomness);
             let point = Signature::from_bytes(&sig).expect("signature").serialize();
+            // The library's own conversion gives the fixture's point, and refuses
+            // the signature for any other round.
+            let quicknet = BeaconKey::quicknet().expect("key");
+            assert_eq!(
+                format!(
+                    "0x{}",
+                    hex::encode(quicknet.precompile_signature(*round, &sig).expect("point"))
+                ),
+                g1(&point)
+            );
+            assert!(quicknet.precompile_signature(*round + 1, &sig).is_err());
             // The point the round's message hashes to: 1 * H(m).
             let hm = sk_one
                 .sign(&round_identity(*round), QUICKNET_DST, &[])

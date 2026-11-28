@@ -1380,19 +1380,28 @@ async fn gas_line(rpc: &dyn JsonRpc, signer: &[u8; 20]) -> Line {
     }
 }
 
-/// The node line: `GET <node>/v1/bulk` answers, and no dataset it lists is
-/// anchored in another book than `net`'s.
+/// The node line: `GET <node>/v1/bulk?limit=500` answers, and no dataset of
+/// that first page is anchored in another book than `net`'s. A page, not the
+/// whole list: the whole list is over 3 MB on a full node and counted apart
+/// (THREATS BULK-LIST-1).
 async fn node_line(node: &str, net: Option<Network>) -> Line {
-    let url = format!("{}/v1/bulk", node.trim_end_matches('/'));
+    let base = format!("{}/v1/bulk", node.trim_end_matches('/'));
+    let url = format!("{base}?limit=500");
     let c = crate::client();
-    let got = crate::send(
-        &c,
-        hyper::Method::GET,
-        &url,
-        "application/json",
-        hyper::body::Bytes::new(),
-    )
-    .await;
+    // The URL rule reads the base; the page size follows it as a query.
+    let got = match onyx_api::x402::check_facilitator_url(&base) {
+        Err(e) => Err(e.replacen("facilitator", "node", 1)),
+        Ok(()) => {
+            crate::send_checked(
+                &c,
+                hyper::Method::GET,
+                &url,
+                "application/json",
+                hyper::body::Bytes::new(),
+            )
+            .await
+        }
+    };
     let v = match got {
         Ok((200, v, _)) if v["datasets"].is_array() => v,
         Ok((status, _, _)) => {
@@ -1431,7 +1440,7 @@ async fn node_line(node: &str, net: Option<Network>) -> Line {
             format!("{url} lists datasets anchored in another book than the application's ({} on chain {})", hx(&n.book), n.chain_id),
             Some("apply for the book this node reads (--chain-id, --book), or name its node".into()),
         ),
-        Some(_) if !anchors.is_empty() => line("ok", "node", format!("{url} answers, and its {} listed dataset(s) are anchored in the application's book", anchors.len()), None),
+        Some(_) if !anchors.is_empty() => line("ok", "node", format!("{url} answers, and the {} dataset(s) of its first page are anchored in the application's book", anchors.len()), None),
         _ => line("ok", "node", format!("{url} answers; it lists no anchored dataset to compare its book with the application's"), None),
     }
 }

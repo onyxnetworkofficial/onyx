@@ -46,9 +46,9 @@ pub fn commit_message(
     )
 }
 
-/// Round tag (L20-F4, L24-F3, L27-F1, ADR-0021): `keccak256("onyx-round-v4" ‖ domain ‖ 0x00 ‖
+/// Round tag (L20-F4, L24-F3, L27-F1, ADR-0021): `keccak256("onyx-round-v5" ‖ domain ‖ 0x00 ‖
 /// ledger id ‖ id u64 BE ‖ commit_close u64 BE ‖ reveal_close u64 BE ‖ min_bond u128 BE ‖
-/// validator_set_root ‖ canary_commit ‖ beacon_height u64 BE ‖
+/// validator_set_root ‖ canary_commit ‖ beacon_round u64 BE ‖
 /// verdict_commit_close u64 BE ‖ verdict_reveal_close u64 BE ‖
 /// canary_open_close u64 BE ‖ pending_close u64 BE ‖ rate_ppm u64 BE ‖ miner_reward u128 BE ‖
 /// validator_fee u128 BE ‖ validator_slash u128 BE ‖ missed_slash u128 BE ‖
@@ -72,7 +72,7 @@ pub fn round_tag(
     let mut sorted = shard_ids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut t = b"onyx-round-v4".to_vec();
+    let mut t = b"onyx-round-v5".to_vec();
     t.extend_from_slice(domain.as_bytes());
     t.push(0);
     t.extend_from_slice(&ledger_id.0);
@@ -82,7 +82,7 @@ pub fn round_tag(
     t.extend_from_slice(&cfg.min_bond.to_be_bytes());
     t.extend_from_slice(&cfg.validator_set_root.0);
     t.extend_from_slice(&cfg.canary_commit.0);
-    t.extend_from_slice(&cfg.beacon_height.to_be_bytes());
+    t.extend_from_slice(&cfg.beacon_round.to_be_bytes());
     let v = &cfg.validation;
     t.extend_from_slice(&v.verdict_commit_close.to_be_bytes());
     t.extend_from_slice(&v.verdict_reveal_close.to_be_bytes());
@@ -143,8 +143,11 @@ pub struct RoundConfig {
     pub validator_set_root: Hash32,
     /// Commitment to the coordinator's canary list (`validate::canary_commit`).
     pub canary_commit: Hash32,
-    /// Height whose block hash is the sampling beacon (after `reveal_close`).
-    pub beacon_height: u64,
+    /// The drand round whose value is the sampling beacon (ADR-0068; a block
+    /// height before it). The contract bounds its due time by the chain's
+    /// clock when the round opens and closes the reveals before it; this
+    /// model counts heights only and has no clock.
+    pub beacon_round: u64,
     /// Validation windows, sampling rate and economics (L24-F3).
     pub validation: ValidationConfig,
     /// Challenge window, panel size, appeals and panel economics (M5,
@@ -156,7 +159,7 @@ pub struct RoundConfig {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RoundError {
     /// Times not in order.
-    #[error("round times must satisfy now < commit_close < reveal_close <= beacon_height")]
+    #[error("round times must satisfy now < commit_close < reveal_close")]
     BadTimes,
     /// Validation windows out of order, rate outside (0, 100%], or the
     /// sampling rate and slashes do not deter a lazy miner
@@ -349,18 +352,16 @@ impl Round {
         ledger: &mut Ledger<R>,
         preflight: &mut dyn FnMut(&ShardSpec) -> Result<(), RoundError>,
     ) -> Result<Round, RoundError> {
-        if !(now < cfg.commit_close
-            && cfg.commit_close < cfg.reveal_close
-            && cfg.reveal_close <= cfg.beacon_height)
-        {
+        if !(now < cfg.commit_close && cfg.commit_close < cfg.reveal_close) {
             return Err(RoundError::BadTimes);
         }
         let v = &cfg.validation;
-        if !(cfg.beacon_height < v.verdict_commit_close
-            // The seed can be drawn at MIN_DRAW_SLACK heights, each leaving a
-            // full verdict window, as on the contract (M6-L44-F3).
+        if !(cfg.reveal_close < v.verdict_commit_close
+            // The seed can be drawn at MIN_DRAW_SLACK heights after the reveals
+            // close, each leaving a full verdict window, as on the contract
+            // (M6-L44-F3, ADR-0068).
             && cfg
-                .beacon_height
+                .reveal_close
                 .saturating_add(MIN_VERDICT_WINDOW + MIN_DRAW_SLACK)
                 <= v.verdict_commit_close
             && v.verdict_commit_close < v.verdict_reveal_close
@@ -426,7 +427,7 @@ impl Round {
         self.tag
     }
 
-    /// The round's configuration (validator set root, canary commitment, beacon height).
+    /// The round's configuration (validator set root, canary commitment, beacon round).
     pub fn config(&self) -> RoundConfig {
         self.cfg
     }
@@ -747,7 +748,7 @@ mod tests {
         let edits: [&dyn Fn(&mut RoundConfig); 6] = [
             &|c| c.commit_close += 1,
             &|c| c.min_bond += 1,
-            &|c| c.beacon_height += 1,
+            &|c| c.beacon_round += 1,
             &|c| c.validation.rate_ppm -= 1,
             &|c| c.validation.missed_slash += 1,
             &|c| c.dispute.panel_slash += 1,
@@ -772,13 +773,13 @@ mod tests {
             ..CFG
         };
         assert_eq!(open_at(c, 10), Some(RoundError::BadTimes));
-        // The beacon may be the reveal deadline itself, not before it.
+        // Verdict commits close at least a verdict window and the draw slack
+        // after the reveals (ADR-0068: no beacon height stands between them).
         let mut c = CFG;
-        c.beacon_height = 200;
-        c.validation.verdict_commit_close = 230;
+        c.validation.verdict_commit_close = c.reveal_close + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK;
         assert_eq!(open_at(c, 10), None);
-        c.beacon_height = 199;
-        assert_eq!(open_at(c, 10), Some(RoundError::BadTimes));
+        c.validation.verdict_commit_close -= 1;
+        assert_eq!(open_at(c, 10), Some(RoundError::BadValidationConfig));
     }
 
     #[test]
@@ -791,10 +792,10 @@ mod tests {
         };
         let bad = Some(RoundError::BadValidationConfig);
         assert_eq!(open_with(&|_| {}), None);
-        // beacon 201 + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK = 231.
-        assert_eq!(open_with(&|v| v.verdict_commit_close = 231), None);
-        assert_eq!(open_with(&|v| v.verdict_commit_close = 230), bad);
-        assert_eq!(open_with(&|v| v.verdict_commit_close = 201), bad);
+        // reveal close 200 + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK = 230 (ADR-0068).
+        assert_eq!(open_with(&|v| v.verdict_commit_close = 230), None);
+        assert_eq!(open_with(&|v| v.verdict_commit_close = 229), bad);
+        assert_eq!(open_with(&|v| v.verdict_commit_close = 200), bad);
         assert_eq!(open_with(&|v| v.verdict_reveal_close = 300), bad);
         assert_eq!(open_with(&|v| v.canary_open_close = 400), None);
         assert_eq!(open_with(&|v| v.canary_open_close = 399), bad);

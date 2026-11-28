@@ -219,7 +219,10 @@ logs_for() {
   while [ "$from" -le "$to" ]; do
     end=$((from + 199))
     [ "$end" -le "$to" ] || end=$to
+    # One more try a range: on 0.2 s blocks a scan from the deploy block is thousands of reads,
+    # and one lost answer stopped a deal on 2026-11-28.
     o=$(cast_ logs --json --from-block "$from" --to-block "$end" --address "$(get contract)" "$@") \
+      || o=$(cast_ logs --json --from-block "$from" --to-block "$end" --address "$(get contract)" "$@") \
       || { printf '%s\n' "$o" | tail -c 400 >&2; echo "eth_getLogs failed for blocks $from..$end" >&2; exit 1; }
     printf '%s\n' "$o"
     from=$((end + 1))
@@ -248,6 +251,22 @@ view() {
   local o
   o=$(read_ call "$@") || exit 1
   awk '{print $1}' <<<"$o"
+}
+# How many deals payer $1 already made for manifest $2, read from the contract's views
+# (`dealCount`, `dealInfo`), not from its logs: a log scan from the deploy block is one read per
+# 200 blocks, about 19,000 on 0.2 s blocks nine days after the deploy, and one lost answer stopped
+# a deal on 2026-11-28. A deal is never paid twice this way either (review STORAGE-R3-3).
+deals_for() {
+  local n i info payer root hits=0
+  n=$(view "$(get contract)" 'dealCount()(uint256)') || exit 1
+  whole "the deal count" "$n"
+  for ((i = 0; i < n; i++)); do
+    info=$(view "$(get contract)" 'dealInfo(uint64)(address,bytes32,bytes32,bytes32,uint32,uint8,uint64,uint64,uint64,uint256,uint256,bool)' "$i") || exit 1
+    payer=$(sed -n 1p <<<"$info")
+    root=$(sed -n 2p <<<"$info")
+    [ "${payer,,}" != "${1,,}" ] || [ "${root,,}" != "${2,,}" ] || hits=$((hits + 1))
+  done
+  echo "$hits"
 }
 # The bond a node of this run posts (bondFor of the declared capacity), read from the contract.
 bond_needed() {
@@ -513,8 +532,7 @@ deal)
     no_pending payer "$payer"
     # A deal this payer already made for this manifest (the id was not recorded) is never paid
     # twice: its first data word is the manifest root.
-    seen=$(logs_for 'DealCreated(uint64 indexed,address indexed,bytes32,bytes32,uint32,uint64,uint8,uint64,uint64,bytes32,uint256,string,string,string)' '' "$payer" \
-      | python3 -I -c 'import json,sys; r=sys.argv[1][2:]; print(sum(1 for l in json.load(sys.stdin) if l["data"][2:66].lower()==r))' "$root")
+    seen=$(deals_for "$payer" "$root") || exit 1
     [ "$seen" = 0 ] || { echo "$ds: the payer already has a deal for manifest $root on chain: record its id by hand; nothing sent" >&2; exit 1; }
     out=$(run "$bin/onyx-storage" deal $(common) --chain-id "$chain_id" --key "$keys/storage-payer.key" \
       --dir "$d" --r 3 --epochs "$deal_epochs" --source-url "https://$domain/")
@@ -535,8 +553,7 @@ deal-catalog)
     [ -z "$(get "deal_$root")" ] || { echo "$root already has deal $(get "deal_$root")"; continue; }
     no_pending payer "$payer"
     # As for `deal`: a deal this payer already made for this manifest is never paid twice.
-    seen=$(logs_for 'DealCreated(uint64 indexed,address indexed,bytes32,bytes32,uint32,uint64,uint8,uint64,uint64,bytes32,uint256,string,string,string)' '' "$payer" \
-      | python3 -I -c 'import json,sys; r=sys.argv[1][2:]; print(sum(1 for l in json.load(sys.stdin) if l["data"][2:66].lower()==r))' "$root")
+    seen=$(deals_for "$payer" "$root") || exit 1
     [ "$seen" = 0 ] || { echo "$root: the payer already has a deal for this manifest on chain: record its id by hand; nothing sent" >&2; exit 1; }
     # A deal must use the publisher's newest catalog (the contract refuses an older one:
     # CatalogSuperseded). The node's manifest answer carries the proof of the newest catalog it

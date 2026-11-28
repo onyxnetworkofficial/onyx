@@ -20,7 +20,7 @@ contract OnyxSettlementVectorsTest is Test {
         c.minBond = 1_000;
         c.validatorSetRoot = vm.parseJsonBytes32(json, ".validatorSetRoot");
         c.canaryCommit = keccak256("canary commit placeholder");
-        c.beaconHeight = 201;
+        c.beaconRound = 201;
         c.validation = OnyxRound.ValidationConfig({
             verdictCommitClose: 300,
             verdictRevealClose: 400,
@@ -152,7 +152,7 @@ contract OnyxSettlementVectorsTest is Test {
         c.minBond = uint128(_u("minBond"));
         c.validatorSetRoot = vm.parseJsonBytes32(json, ".evmSeed.cfg.validatorSetRoot");
         c.canaryCommit = vm.parseJsonBytes32(json, ".evmSeed.cfg.canaryCommit");
-        c.beaconHeight = uint64(_u("beaconHeight"));
+        c.beaconRound = uint64(_u("beaconRound"));
         c.validation = OnyxRound.ValidationConfig({
             verdictCommitClose: uint64(_u("verdictCommitClose")),
             verdictRevealClose: uint64(_u("verdictRevealClose")),

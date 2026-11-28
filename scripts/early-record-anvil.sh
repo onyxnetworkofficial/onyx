@@ -126,9 +126,13 @@ call() { c call "$@" | awk '{print $1}'; }
 token=$(deploy tONYX test-token-v1 OnyxTestToken.sol/OnyxTestToken.json "$(enc 'f(address)' "${A[minter]}")")
 disputes=$(deploy OnyxDisputes disputes-v1 OnyxDisputes.sol/OnyxDisputes.json "")
 round_lib=$(deploy OnyxRound - OnyxRound.sol/OnyxRound.json "")
+# The settlement's ninth argument is its beacon store (ADR-0068): the local, settable one on anvil.
+# It refuses an address with no code (THREATS BCN-NOSTORE-1); an older eight-value encoding here
+# read a word of the name as that address.
+beacons=$(deploy OnyxDevBeaconStore - OnyxDevBeaconStore.sol/OnyxDevBeaconStore.json "")
 settlement=$(deploy OnyxSettlement settlement-v1 OnyxSettlement.sol/OnyxSettlement.json "$(enc \
-  'f(address,address,address,string,uint64,uint128,uint128,uint128)' "$token" "${A[coord]}" "$disputes" \
-  onyx.testnet 1800 100000000 100000000 10000000)" "OnyxRound=$round_lib")
+  'f(address,address,address,string,uint64,uint128,uint128,uint128,address)' "$token" "${A[coord]}" "$disputes" \
+  onyx.testnet 1800 100000000 100000000 10000000 "$beacons")" "OnyxRound=$round_lib")
 sendu "$disputes" 'bind(address)' "$settlement"
 registry=$(deploy OnyxRegistry registry-v1 OnyxRegistry.sol/OnyxRegistry.json "$(enc 'f(address,address)' "$deployer" "$settlement")")
 book=$(deploy OnyxSignedBook signed-book-v1 OnyxSignedBook.sol/OnyxSignedBook.json "$(enc 'f(address)' "${A[reviewer]}")")

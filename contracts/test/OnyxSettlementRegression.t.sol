@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxSettlementTest} from "./OnyxSettlement.t.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
+import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxSig} from "../src/OnyxSig.sol";
@@ -44,7 +45,7 @@ contract OnyxSettlementRegressionTest is OnyxSettlementTest {
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
         sx().refundVoidedShard(ID, shard); // round not voided
         vm.roll(base + 201 + 257);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         sx().refundVoidedShard(ID, shard);
         assertEq(st.balanceOf(m1), BOND);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
@@ -77,7 +78,7 @@ contract OnyxSettlementRegressionTest is OnyxSettlementTest {
         _reveal(m2, SALT2, fields.root);
         _reveal(m1, SALT1, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         _vote(OnyxRound.AGREE, bytes32(0), true);
         _openNoCanaries();
         st.finalizeShard(ID, shard);
@@ -91,7 +92,7 @@ contract OnyxSettlementRegressionTest is OnyxSettlementTest {
     function test_F6_CanaryDeadlineOnVoidedRoundRefused() public {
         _open();
         vm.roll(base + 201 + 257);
-        st.drawSeed(ID); // voids
+        OnyxSettlementExt(address(st)).drawSeed(ID); // voids
         vm.roll(base + 450);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
         sx().missCanaryDeadline(ID);
@@ -122,7 +123,7 @@ contract OnyxSettlementRegressionTest is OnyxSettlementTest {
     /// A verdict window that closes before any verdict could be committed is refused.
     function test_F3_ImpossibleVerdictWindowRefused() public {
         OnyxRound.RoundConfig memory c = _cfg();
-        c.validation.verdictCommitClose = c.beaconHeight + 1;
+        c.validation.verdictCommitClose = c.revealClose + 1;
         vm.expectRevert(OnyxLedger.BadConfig.selector);
         _openWith(c);
     }
@@ -230,7 +231,7 @@ contract OnyxSettlementRegressionTest is OnyxSettlementTest {
         }
         vm.roll(base + 201 + 257);
         uint256 g = gasleft();
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertLt(g - gasleft(), cap, "void call bounded");
         uint256 worst;
         for (uint256 k = 0; k < nShards; k++) {

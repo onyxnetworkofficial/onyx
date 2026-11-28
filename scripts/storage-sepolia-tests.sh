@@ -55,7 +55,7 @@ block-number)
   echo "${FAKE_HEAD:-1000}" ;;
 logs)
   # logs --json --from-block F --to-block E ... (F is $4)
-  [ "${FAKE_LOGS_FAIL:-0}" = 0 ] || { echo "Error: HTTP 429 Too Many Requests"; exit 1; }
+  [ "${FAKE_LOGS_FAIL:-0}" = 0 ] || { echo "Error: HTTP 429 Too Many Requests"; exit 1; }; [ -z "${FAKE_LOGS_FAIL_ONCE:-}" ] || [ -f "$FAKE_CALLS/logs-failed" ] || { : >"$FAKE_CALLS/logs-failed"; echo "Error: timed out"; exit 1; }
   [ "$4" -lt "${FAKE_LOGS_FAIL_FROM:-999999999}" ] || { echo "Error: HTTP 429 Too Many Requests"; exit 1; }
   echo "$4" >>"$FAKE_CALLS/ranges.log"
   echo "${FAKE_LOGS:-[]}" ;;
@@ -87,7 +87,7 @@ call)
     # A deal's file holds "END CLOSED"; without one: the deal of the older cases.
     end=${FAKE_END:-10} closed=false
     [ ! -f "$FAKE_CHAIN/deal_$4" ] || read -r end closed <"$FAKE_CHAIN/deal_$4"
-    printf '%s\n' 0x01 0x02 0x03 0x04 1 3 100 2 "$end" 5 4 "$closed" ;;
+    printf '%s\n' "${FAKE_DEAL_PAYER:-0x01}" "${FAKE_DEAL_ROOT:-0x02}" 0x03 0x04 1 3 100 2 "$end" 5 4 "$closed" ;;
   nodeInfo*)
     # A node's file holds "STATUS BOND REMOVED_FROM"; no file: an unknown id (status 0).
     st=0 bond=0 from=0
@@ -238,8 +238,8 @@ grep -q node_n1 "$state" && bad "a node id was recorded without NODE_ID" || ok "
 
 # 3. deal.
 fresh
-FAKE_HEAD_FAIL=1 run "deal stops when the head read fails" 1 "eth_blockNumber failed" deal "$t/ds"
-nothing_sent "deal after a failed head read"
+FAKE_CALL_FAIL=dealCount run "deal stops when the deals cannot be read" 1 "cast call failed" deal "$t/ds"
+nothing_sent "deal after a failed deal read"
 fresh
 FAKE_PENDING=5 run "deal waits for an unmined transaction of the payer" 1 "not yet mined" deal "$t/ds"
 nothing_sent "deal over an unmined transaction"
@@ -261,7 +261,8 @@ fresh
 FAKE_PENDING=5 run "deal-catalog waits for an unmined transaction of the payer" 1 "not yet mined" deal-catalog --yes "$root"
 nothing_sent "deal-catalog over an unmined transaction"
 fresh
-FAKE_LOGS='[{"data": "0x'"${root#0x}"'"}]' run "a catalog deal already on chain is not paid again" 1 "already has a deal for this manifest" deal-catalog --yes "$root"
+echo "10 false" >"$t/chain/deal_0"
+FAKE_DEAL_PAYER=0x00000000000000000000000000000000000000AA FAKE_DEAL_ROOT=$root run "a catalog deal already on chain is not paid again" 1 "already has a deal for this manifest" deal-catalog --yes "$root"
 nothing_sent "deal-catalog over a deal on chain"
 fresh
 run "deal-catalog pays once with answering reads" 0 "DEAL_ID=7" deal-catalog --yes "$root"
@@ -483,6 +484,21 @@ run "gas stops on a balance that is not a number" 1 "the test ETH of n2 is not a
 echo 2 >"$t/chain/wei_0x0000000000000000000000000000000000000002"
 STORAGE_GAS_FLOOR_WEI=1 run "gas reads its floor from STORAGE_GAS_FLOOR_WEI" 0 "n1 0x0000000000000000000000000000000000000001 wei=100000000000000 ok" gas
 rm -f "$t/chain"/wei_*
+
+# THREATS STOR-SCAN-1 (2026-11-28): the deal check reads the contract's deals, never a log scan from the deploy block; a
+# deal of another payer, or of another manifest, is not this payer's; a lost log answer is tried once more.
+fresh
+echo "10 false" >"$t/chain/deal_0"
+FAKE_DEAL_PAYER=0x00000000000000000000000000000000000000bb FAKE_DEAL_ROOT=$root run "another payer's deal for the manifest is not this payer's" 0 "DEAL_ID=7" deal-catalog --yes "$root"
+[ ! -s "$t/calls/ranges.log" ] && ok "  ... no log range read for the deal check" || bad "the deal check read log ranges"
+fresh
+echo "10 false" >"$t/chain/deal_0"
+FAKE_DEAL_PAYER=0x00000000000000000000000000000000000000aa FAKE_DEAL_ROOT=0x02 run "the payer's deal for another manifest does not stop this one" 0 "DEAL_ID=7" deal-catalog --yes "$root"
+fresh
+rm -f "$t/calls/logs-failed"
+FAKE_LOGS_FAIL_ONCE=1 run "register tries a lost log answer once more" 0 "n3 NODE_ID=0x" register
+[ -f "$t/calls/logs-failed" ] && ok "  ... one log read was lost and read again" || bad "the lost log read was not made"
+rm -f "$t/calls/logs-failed"
 
 if [ "$fails" != 0 ]; then
   echo "STORAGE-SEPOLIA TESTS FAILED ($fails)" >&2

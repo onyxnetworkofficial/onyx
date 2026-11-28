@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxSettlementTest} from "./OnyxSettlement.t.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
+import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxSig} from "../src/OnyxSig.sol";
@@ -47,7 +48,7 @@ contract OnyxSettlementReviewTest is OnyxSettlementTest {
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         for (uint256 i = 0; i < 3; i++) {
             _commitV(vals[i], m1, OnyxRound.AGREE);
         }
@@ -149,19 +150,26 @@ contract OnyxSettlementReviewTest is OnyxSettlementTest {
         c.validation.canaryOpenClose = base + 460; // beacon base+201, +256 = base+457
         _openCfg(c);
         vm.roll(base + 460);
+        vm.warp(beacons.dueTime(beaconRound)); // due, and nobody delivered or drew it
         uint128 bondBefore = st.coordinatorBond();
         sx().missCanaryDeadline(ID);
         assertEq(st.coordinatorBond(), bondBefore, "no slash on a voided round");
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
-        st.drawSeed(ID); // already voided
+        OnyxSettlementExt(address(st)).drawSeed(ID); // already voided
     }
 
-    /// M6-L34-F4: before the beacon lapses, the deadline needs a drawn seed.
-    function test_L34_F4_CanaryMissNeedsSeed() public {
+    /// M6-L34-F4, ADR-0068: at the canary deadline a round with no seed was never sampled and
+    /// cannot be any more: it is voided and the coordinator is not slashed.
+    function test_L34_F4_CanaryMissWithNoSeedVoidsAndSlashesNobody() public {
         _open();
-        vm.roll(base + 450); // beacon base+201: 249 blocks, still drawable
-        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        uint128 bondBefore = st.coordinatorBond();
+        vm.roll(base + 450);
+        vm.warp(beacons.dueTime(beaconRound)); // due, and nobody delivered or drew it
         sx().missCanaryDeadline(ID);
+        assertEq(st.coordinatorBond(), bondBefore, "no slash");
+        assertEq(st.canaryRoundsOpen(), 0);
+        vm.expectRevert(OnyxLedger.WrongPhase.selector);
+        OnyxSettlementExt(address(st)).drawSeed(ID); // voided
     }
 
     // ------------------------------------------------------------------ F1 (gas bounds)
@@ -250,7 +258,7 @@ contract OnyxSettlementReviewTest is OnyxSettlementTest {
         assertLt(openGas, GAS_BUDGET, "openRound within budget");
         ms = _commitRevealAll();
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         if (vote) _everyoneAgrees(ms, rate);
         else _oneAgrees(ms, rate);
         _openNoCanaries();
@@ -382,7 +390,7 @@ contract OnyxSettlementReviewTest is OnyxSettlementTest {
         if (revealMask & 1 != 0) _reveal(m1, SALT1, fields.root);
         if (revealMask & 2 != 0) _reveal(m2, SALT2, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         address[2] memory ms = [m1, m2];
         for (uint256 i = 0; i < 3; i++) {
             for (uint256 j = 0; j < 2; j++) {
@@ -421,7 +429,7 @@ contract OnyxSettlementReviewTest is OnyxSettlementTest {
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
         vm.roll(base + 201 + 257);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         sx().refundVoidedShard(ID, shard);
         _solvent();
     }

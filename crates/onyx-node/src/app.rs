@@ -598,12 +598,19 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         .await?,
     );
     // THREATS L2C-2: the dispute game and the linked round library, when the
-    // manifest pins them, must be the deployed builds too.
-    if d.disputes.is_some() || d.round_library.is_some() {
+    // manifest pins them, must be the deployed builds too; so must the drand
+    // beacon store the settlement draws its seeds from (BCN-STORE-1).
+    if d.disputes.is_some() || d.round_library.is_some() || d.beacon_store.is_some() {
         startup_step("linked code", STARTUP_TRIES, STARTUP_FIRST_WAIT, || async {
-            onyx_api::roots::check_linked_code(&rpc(&c), &d.settlement, d.disputes, d.round_library)
-                .await
-                .map_err(|e| format!("settlement {}: {e}", hx(&d.settlement)))
+            onyx_api::roots::check_linked_code(
+                &rpc(&c),
+                &d.settlement,
+                d.disputes,
+                d.round_library,
+                d.beacon_store,
+            )
+            .await
+            .map_err(|e| format!("settlement {}: {e}", hx(&d.settlement)))
         })
         .await?;
     }

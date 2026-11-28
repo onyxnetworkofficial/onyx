@@ -4,6 +4,8 @@ pragma solidity ^0.8.24;
 import {OnyxLedger, IDisputesBinding} from "../src/OnyxLedger.sol";
 import {OnyxSettlementTest} from "./OnyxSettlement.t.sol";
 import {OnyxSettlement, IERC20Min} from "../src/OnyxSettlement.sol";
+import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxSig} from "../src/OnyxSig.sol";
@@ -21,8 +23,9 @@ contract Harness is OnyxSettlement {
         uint64 u,
         uint128 a,
         uint128 b,
-        uint128 s
-    ) OnyxSettlement(t, c, x, d, u, a, b, s) {}
+        uint128 s,
+        IOnyxBeaconStore k
+    ) OnyxSettlement(t, c, x, d, u, a, b, s, k) {}
 
     function assessNew(uint64 id, bytes32 shard)
         external
@@ -117,7 +120,8 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
             50,
             1_000,
             1_000,
-            500
+            500,
+            IOnyxBeaconStore(address(beacons))
         );
         vm.etch(address(st), address(tmp).code);
         h = Harness(address(st));
@@ -169,7 +173,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
             if (frv[j]) _reveal(fms[j], _sid(j), fields.root);
         }
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
     }
 
     /// 0 none, 1 commit Agree only, 2..5 commit+reveal kind 0..3
@@ -418,7 +422,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
             _reveal(ms[j], keccak256(abi.encodePacked("s", j)), fields.root);
         }
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         _oneAgree(ms, rate);
         vm.roll(base + 450); // canaries unopened: settle also applies the missed deadline
     }
@@ -461,8 +465,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         OnyxRound.RoundConfig memory c = _cfg();
         c.commitClose = uint64(block.number) + 100;
         c.revealClose = c.commitClose + 100;
-        c.beaconHeight = c.revealClose + 1;
-        c.validation.verdictCommitClose = c.beaconHeight + 100;
+        c.validation.verdictCommitClose = c.revealClose + 100;
         c.validation.verdictRevealClose = c.validation.verdictCommitClose + 100;
         c.validation.canaryOpenClose = c.validation.verdictRevealClose + 50;
         c.validation.pendingClose = c.validation.canaryOpenClose + 150;
@@ -508,14 +511,14 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
 
         st.voidShard(ID, shard); // voids the round and refunds this shard
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         sx().reclaimBudget(ID);
         _solventHere();
         (uint256 m1A, uint256 m2A, uint256 burnedA) =
             (st.balanceOf(m1), st.balanceOf(m2), st.burned());
 
         vm.revertToState(snap);
-        st.drawSeed(ID); // voids the round
+        OnyxSettlementExt(address(st)).drawSeed(ID); // voids the round
         sx().refundVoidedShard(ID, shard);
         sx().reclaimBudget(ID);
         _solventHere();
@@ -525,7 +528,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         assertEq(m2A, BOND, "the unrevealed bond comes back on a voided round");
 
         vm.revertToState(snap);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         st.voidShard(ID, shard); // on a voided round voidShard is refundVoidedShard
         assertEq(st.balanceOf(m2), m2A, "voidShard after the round void refunds too");
     }
@@ -536,7 +539,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
     function test_L35_F2_DrawSeedAtPendingCloseVoids() public {
         OnyxRound.RoundConfig memory c = _cfg();
         c.validation.verdictCommitClose =
-            c.beaconHeight + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK();
+            c.revealClose + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK();
         c.validation.verdictRevealClose = c.validation.verdictCommitClose + 20;
         c.validation.canaryOpenClose = c.validation.verdictRevealClose;
         c.validation.pendingClose = c.validation.canaryOpenClose + st.MIN_PENDING_GAP();
@@ -551,8 +554,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         vm.roll(base + 100);
         _reveal(m1, SALT1, fields.root);
         vm.roll(c.validation.pendingClose);
-        assertLt(block.number - c.beaconHeight, st.BEACON_WINDOW(), "beacon still in range");
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertEq(st.seedOf(ID), bytes32(0), "no useless seed");
         sx().refundVoidedShard(ID, shard);
         assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Voided));
@@ -564,7 +566,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
     function _openShortVerdict() internal returns (OnyxRound.RoundConfig memory c) {
         c = _cfg();
         c.validation.verdictCommitClose =
-            c.beaconHeight + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK();
+            c.revealClose + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK();
         c.validation.verdictRevealClose = c.validation.verdictCommitClose + 20;
         c.validation.canaryOpenClose = c.validation.verdictRevealClose;
         c.validation.pendingClose = c.validation.canaryOpenClose + st.MIN_PENDING_GAP();
@@ -584,7 +586,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         OnyxRound.RoundConfig memory c = _openShortVerdict();
         vm.roll(c.validation.verdictCommitClose);
         assertLt(block.number, c.validation.pendingClose, "before pendingClose");
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertEq(st.seedOf(ID), bytes32(0), "no verdictless seed");
         sx().refundVoidedShard(ID, shard);
         assertEq(uint8(st.shardStatus(ID, shard)), uint8(OnyxLedger.ShardStatus.Voided));
@@ -596,7 +598,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
     function test_L37_F2_SeedOneBlockBeforeVerdictCommitCloseVoids() public {
         OnyxRound.RoundConfig memory c = _openShortVerdict();
         vm.roll(c.validation.verdictCommitClose - 1);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertEq(st.seedOf(ID), bytes32(0), "no 1-block verdict window");
         sx().refundVoidedShard(ID, shard);
         _solventHere();
@@ -605,23 +607,23 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
     function test_L37_F2_SeedInsideMinVerdictWindowVoids() public {
         OnyxRound.RoundConfig memory c = _openShortVerdict();
         vm.roll(c.validation.verdictCommitClose - st.MIN_VERDICT_WINDOW() + 1);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertEq(st.seedOf(ID), bytes32(0), "window shorter than MIN_VERDICT_WINDOW");
     }
 
-    /// The tightest valid config (verdictCommitClose = beaconHeight + MIN_VERDICT_WINDOW +
+    /// The tightest valid config (verdictCommitClose = revealClose + MIN_VERDICT_WINDOW +
     /// MIN_DRAW_SLACK) can draw the seed at every one of its first MIN_DRAW_SLACK blocks, each
     /// leaving a full verdict window (M6-L44-F3).
     function test_L37_F2_SeedWithFullMinVerdictWindowDraws() public {
         OnyxRound.RoundConfig memory c = _openShortVerdict();
         uint256 snap = vm.snapshotState();
-        vm.roll(c.beaconHeight + 1);
-        st.drawSeed(ID);
+        vm.roll(c.revealClose + 1);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertTrue(st.seedOf(ID) != bytes32(0), "first block draws");
         vm.revertToState(snap);
         vm.roll(c.validation.verdictCommitClose - st.MIN_VERDICT_WINDOW());
-        assertEq(block.number, c.beaconHeight + st.MIN_DRAW_SLACK(), "slack blocks");
-        st.drawSeed(ID);
+        assertEq(block.number, c.revealClose + st.MIN_DRAW_SLACK(), "slack blocks");
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         assertTrue(st.seedOf(ID) != bytes32(0), "last of MIN_DRAW_SLACK blocks draws");
     }
 
@@ -630,7 +632,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
     function test_L45_F3_ConfigWithoutDrawSlackRefused() public {
         OnyxRound.RoundConfig memory c = _cfg();
         c.validation.verdictCommitClose =
-            c.beaconHeight + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK() - 1;
+            c.revealClose + st.MIN_VERDICT_WINDOW() + st.MIN_DRAW_SLACK() - 1;
         c.validation.verdictRevealClose = c.validation.verdictCommitClose + 20;
         c.validation.canaryOpenClose = c.validation.verdictRevealClose;
         c.validation.pendingClose = c.validation.canaryOpenClose + st.MIN_PENDING_GAP();
@@ -656,7 +658,6 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         string memory json = vm.readFile("../fixtures/settlement/vectors.json");
         assertEq(vm.parseJsonUint(json, ".seedDraw.minVerdictWindow"), st.MIN_VERDICT_WINDOW());
         assertEq(vm.parseJsonUint(json, ".seedDraw.minDrawSlack"), st.MIN_DRAW_SLACK());
-        assertEq(vm.parseJsonUint(json, ".seedDraw.beaconWindow"), st.BEACON_WINDOW());
         uint256[] memory vccs = vm.parseJsonUintArray(json, ".seedDraw.vcc");
         uint256[] memory ats = vm.parseJsonUintArray(json, ".seedDraw.at");
         bool[] memory voidss = vm.parseJsonBoolArray(json, ".seedDraw.voids");
@@ -670,7 +671,7 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
             bool voids = voidss[i];
             uint256 snap = vm.snapshotState();
             OnyxRound.RoundConfig memory c = _cfg();
-            c.validation.verdictCommitClose = c.beaconHeight + vcc;
+            c.validation.verdictCommitClose = c.revealClose + vcc;
             c.validation.verdictRevealClose = c.validation.verdictCommitClose + 20;
             c.validation.canaryOpenClose = c.validation.verdictRevealClose;
             c.validation.pendingClose = c.validation.canaryOpenClose + st.MIN_PENDING_GAP();
@@ -681,8 +682,8 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
                 OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
             );
             st.openRound(ID, c, ids, inits);
-            vm.roll(c.beaconHeight + at);
-            st.drawSeed(ID);
+            vm.roll(c.revealClose + at);
+            OnyxSettlementExt(address(st)).drawSeed(ID);
             assertEq(st.seedOf(ID) == bytes32(0), voids, string.concat("case ", vm.toString(i)));
             vm.revertToState(snap);
         }
@@ -738,11 +739,11 @@ contract OnyxSettlementL35Test is OnyxSettlementTest {
         inits[0] = OnyxLedger.ShardInit(
             OnyxCommit.shardFieldsHash(fields), keccak256("params"), keccak256("registry")
         );
-        // 2 x 50,000 + 2 x (256 + 150) = 100,812 > 100,000.
+        // 2 x 50,000 + 2 x (4,096 + 150) + 64 = 108,556 > 100,000.
         c.dispute.challengeWindow = 50_000;
         vm.expectRevert(OnyxLedger.BadConfig.selector);
         st.openRound(ID, c, ids, inits);
-        c.dispute.challengeWindow = 49_000; // 98,812: fits
+        c.dispute.challengeWindow = 45_000; // 98,556: fits
         st.openRound(ID, c, ids, inits);
     }
 }

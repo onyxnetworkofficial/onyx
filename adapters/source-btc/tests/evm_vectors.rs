@@ -13,8 +13,7 @@ use onyx_coordinator::recompute::no_valid_root_marker;
 use onyx_coordinator::round::{commit_message, round_tag, RoundConfig};
 use onyx_coordinator::validate::{
     assigned, canary_commit, sample_seed, seed_draw_voids, verdict_commit_hash, verdict_right,
-    Canary, ValidationConfig, ValidatorSet, Verdict, BEACON_WINDOW, MIN_DRAW_SLACK,
-    MIN_VERDICT_WINDOW,
+    Canary, ValidationConfig, ValidatorSet, Verdict, MIN_DRAW_SLACK, MIN_VERDICT_WINDOW,
 };
 use onyx_core::{evm_ledger_id, keccak256, Hash32, MinerAddress};
 use onyx_labels::attest::{eip191_digest, eip191_recover};
@@ -149,7 +148,7 @@ fn reward_order_from_a_real_round() -> (Vec<u64>, usize) {
         min_bond: 1_000,
         validator_set_root: Hash32::ZERO,
         canary_commit: Hash32::ZERO,
-        beacon_height: 201,
+        beacon_round: 201,
         validation: ValidationConfig {
             verdict_commit_close: 300,
             verdict_reveal_close: 400,
@@ -247,7 +246,7 @@ fn unrevealed_slashing_from_a_real_round(f: &Fixture, actions: &[[u8; 2]]) -> se
         min_bond: 1_000,
         validator_set_root: set.root(),
         canary_commit: canary_commit(&[], &salt).expect("empty"),
-        beacon_height: 201,
+        beacon_round: 201,
         validation: ValidationConfig {
             verdict_commit_close: 300,
             verdict_reveal_close: 400,
@@ -403,7 +402,7 @@ fn evm_seed_from_a_real_round(
         min_bond: 1_000,
         validator_set_root: set.root(),
         canary_commit: canary_commit(&[], &salt).expect("empty"),
-        beacon_height: 201,
+        beacon_round: 201,
         validation: ValidationConfig {
             verdict_commit_close: 300,
             verdict_reveal_close: 400,
@@ -505,7 +504,7 @@ fn evm_seed_from_a_real_round(
             "commitClose": cfg.commit_close, "revealClose": cfg.reveal_close,
             "minBond": cfg.min_bond.to_string(),
             "validatorSetRoot": hx(&cfg.validator_set_root),
-            "canaryCommit": hx(&cfg.canary_commit), "beaconHeight": cfg.beacon_height,
+            "canaryCommit": hx(&cfg.canary_commit), "beaconRound": cfg.beacon_round,
             "verdictCommitClose": v.verdict_commit_close,
             "verdictRevealClose": v.verdict_reveal_close,
             "canaryOpenClose": v.canary_open_close, "pendingClose": v.pending_close,
@@ -894,7 +893,7 @@ fn settlement_contract_vectors_match() {
         min_bond: 1_000,
         validator_set_root: set.root(),
         canary_commit: keccak256(b"canary commit placeholder"),
-        beacon_height: 201,
+        beacon_round: 201,
         validation: ValidationConfig {
             verdict_commit_close: 300,
             verdict_reveal_close: 400,
@@ -982,14 +981,14 @@ fn settlement_contract_vectors_match() {
         (30, 10),
         (30, 11),
         (30, 30),
-        (400, 256),
-        (400, 257),
+        (400, 380),
+        (400, 381),
     ];
     let seed_vcc: Vec<u64> = seed_cases.iter().map(|c| c.0).collect();
     let seed_at: Vec<u64> = seed_cases.iter().map(|c| c.1).collect();
     let seed_voids: Vec<bool> = seed_cases
         .iter()
-        .map(|&(vcc, at)| seed_draw_voids(1_000, 1_000 + vcc, 1_000 + at))
+        .map(|&(vcc, at)| seed_draw_voids(1_000 + vcc, 1_000 + at))
         .collect();
     let disputes = dispute_vectors(&ledger);
     let evm_seed = evm_seed_from_a_real_round(&fx, chain_id, &ledger_addr);
@@ -1027,12 +1026,11 @@ fn settlement_contract_vectors_match() {
         "assignments": assignments,
         "rewardOrder": { "revealSeqs": reveal_seqs, "winnerIndex": winner_index },
         // M6-L44-F3: when drawing the seed voids the round (Rust `seed_draw_voids`, contract
-        // `drawSeed`). Heights are offsets from the beacon height; `vcc` is
+        // `drawSeed`). Heights are offsets from the reveal close; `vcc` is
         // verdict_commit_close. The tightest valid config is vcc = window + slack.
         "seedDraw": {
             "minVerdictWindow": MIN_VERDICT_WINDOW,
             "minDrawSlack": MIN_DRAW_SLACK,
-            "beaconWindow": BEACON_WINDOW,
             "vcc": seed_vcc,
             "at": seed_at,
             "voids": seed_voids,

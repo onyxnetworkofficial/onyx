@@ -95,7 +95,7 @@ const CFG: RoundConfig = RoundConfig {
     min_bond: 1_000,
     validator_set_root: onyx_core::Hash32([0; 32]),
     canary_commit: onyx_core::Hash32([0; 32]),
-    beacon_height: 201,
+    beacon_round: 201,
     validation: ValidationConfig {
         verdict_commit_close: 300,
         verdict_reveal_close: 400,
@@ -665,7 +665,7 @@ fn validation_rules_are_fixed_at_open() {
     );
     // M6-L44-F3: the seed must be drawable at MIN_DRAW_SLACK heights, each
     // leaving a full verdict window, exactly as the contract's _checkConfig.
-    let tight = CFG.beacon_height + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK;
+    let tight = CFG.reveal_close + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK;
     assert_eq!(
         open(with(ValidationConfig {
             verdict_commit_close: tight - 1,

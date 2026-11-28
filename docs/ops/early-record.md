@@ -261,8 +261,8 @@ RETRY-R1-*), so a stop that passes by itself no longer ends the run failed:
 | Stage | Tried again when `onyx-publish` says (exit 75, last line `TRANSIENT class=...`) | Why it is safe |
 |---|---|---|
 | `catalog-anchor` | `not_mined` (no receipt within 180 s), `earlier_pending` (an earlier transaction of the key is unmined and young, or the node says the nonce is taken), `rpc_unreachable`, `rpc_http` (429, 408, 5xx), `rpc_busy` (a rate limit, a backend behind the head), `rpc_internal`, `pool_full`, `underpriced`, `fee_cap` (a fee spike above the cap), `not_visible` (mined, or refused by the book as a second copy, the record not readable yet) | It reads the book first and sends nothing when the report is recorded. It keeps what it sent in `OUT/catalogs/<day>.bin.anchor-tx.json` (nonce, hashes, fees, the signed bytes; no key) and, run again, waits for that transaction or replaces it at the same nonce ("A stuck transaction" below). Any second transaction carries the same report, which the book takes once |
-| `catalog-upload` | `not_final` (the anchor not final in time), `node_busy` (429, 502, a passing 503, eight in a row), `node_error` (another 5xx), `node_unreachable` | The node takes a catalog it holds again without change |
-| `upload`, `upload-exclusions` | The same four | It sends only the shards the node misses |
+| `catalog-upload` | `not_final` (the anchor not final in time), `node_busy` (429, 502, a passing 503, eight in a row), `node_error` (another 5xx), `node_unreachable`, `not_held` (the node answered 2xx twice but did not serve the catalog back: the tool reads each catalog back after its upload, THREATS PUB-CAT-1) | The node takes a catalog it holds again without change |
+| `upload`, `upload-exclusions` | The first four | It sends only the shards the node misses |
 
 **Never tried again:** anything before these stages (the build, the privacy scan, `verify`, the
 catalog, the signature: exits 1, 3 and 4 as before), and every refusal of the three stages, which

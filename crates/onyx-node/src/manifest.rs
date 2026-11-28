@@ -30,6 +30,9 @@
 //! `roundLibraryCodeHash` (THREATS L2C-2), are optional pairs: the dispute
 //! game and the linked round library are then pinned by code like the
 //! settlement, and the start refuses another build of either.
+//! `beaconStore` with `beaconStoreCodeHash` (ADR-0068, THREATS BCN-STORE-1)
+//! pins the drand beacon store the settlement draws its seeds from the same
+//! way: the start checks the hash and that the settlement's `beacon()` is it.
 
 use crate::config::Env;
 use onyx_core::Hash32;
@@ -75,6 +78,11 @@ pub struct Deployment {
     /// (`roundLibrary`, `roundLibraryCodeHash`, together; L2C-2). The start
     /// checks the hash and that the settlement's code calls this address.
     pub round_library: Option<([u8; 20], Hash32)>,
+    /// The beacon store and the keccak-256 of its runtime code
+    /// (`beaconStore`, `beaconStoreCodeHash`, together; ADR-0068, THREATS
+    /// BCN-STORE-1). The start checks the hash and that the settlement's
+    /// `beacon()` is this address.
+    pub beacon_store: Option<([u8; 20], Hash32)>,
     /// The raw manifest (for `PayToPin::from_manifest`).
     pub raw: Value,
 }
@@ -158,6 +166,7 @@ impl Deployment {
         };
         let disputes = pair("disputes", "disputesCodeHash")?;
         let round_library = pair("roundLibrary", "roundLibraryCodeHash")?;
+        let beacon_store = pair("beaconStore", "beaconStoreCodeHash")?;
         let deploy_block = match v.get("deployBlock") {
             None | Some(Value::Null) => None,
             Some(b) => Some(
@@ -178,6 +187,7 @@ impl Deployment {
             signed_book,
             disputes,
             round_library,
+            beacon_store,
             raw: v.clone(),
         })
     }
@@ -274,19 +284,23 @@ mod tests {
         for (addr, hash) in [
             ("disputes", "disputesCodeHash"),
             ("roundLibrary", "roundLibraryCodeHash"),
+            ("beaconStore", "beaconStoreCodeHash"),
         ] {
             let mut v = m(BASE_SEPOLIA_CHAIN_ID);
             let d = Deployment::from_json(&v, Env::Testnet, false).expect("parse");
-            assert_eq!((d.disputes, d.round_library), (None, None));
+            assert_eq!(
+                (d.disputes, d.round_library, d.beacon_store),
+                (None, None, None)
+            );
             v[addr] = json!(format!("0x{}", "aa".repeat(20)));
             let e = Deployment::from_json(&v, Env::Testnet, false).expect_err("half");
             assert!(e.contains("come together"), "{e}");
             v[hash] = json!(format!("0x{}", "bb".repeat(32)));
             let d = Deployment::from_json(&v, Env::Testnet, false).expect("pair");
-            let got = if addr == "disputes" {
-                d.disputes
-            } else {
-                d.round_library
+            let got = match addr {
+                "disputes" => d.disputes,
+                "roundLibrary" => d.round_library,
+                _ => d.beacon_store,
             };
             assert_eq!(got, Some(([0xaa; 20], Hash32([0xbb; 32]))));
             v[addr] = json!(format!("0x{}", "00".repeat(20)));

@@ -37,7 +37,7 @@ const CFG: RoundConfig = RoundConfig {
     min_bond: 1_000,
     validator_set_root: Hash32([0; 32]),
     canary_commit: Hash32([0; 32]),
-    beacon_height: 201,
+    beacon_round: 201,
     validation: ValidationConfig {
         verdict_commit_close: 300,
         verdict_reveal_close: 400,
@@ -1534,7 +1534,7 @@ fn a_correction_to_no_valid_root_holds_the_work_and_then_releases_it() {
     let late = RoundConfig {
         commit_close: 1_100,
         reveal_close: 1_200,
-        beacon_height: 1_201,
+        beacon_round: 1_201,
         validator_set_root: s.set.root(),
         canary_commit: canary_commit(&[], &keccak256(b"later")).expect("empty"),
         validation: ValidationConfig {

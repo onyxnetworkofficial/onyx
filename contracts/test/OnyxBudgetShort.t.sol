@@ -10,6 +10,7 @@ import {OnyxLedger, IERC20Min} from "../src/OnyxLedger.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
 import {OnyxSig} from "../src/OnyxSig.sol";
 import {OnyxSettlement} from "../src/OnyxSettlement.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 
 /// Review L2-R1 (ADR-0022 Amendment 1): a rerun case pays a validator's fee once per revealed
@@ -81,7 +82,7 @@ contract OnyxBudgetShortTest is OnyxDisputesTest {
         _reveal(m1, SALT1, fields.root);
         _reveal(m2, SALT2, OTHER);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         for (uint256 i = 0; i < 6; i++) {
             _commitVR(vv[i], m1, OnyxRound.AGREE, bytes32(0));
             _commitVR(vv[i], m2, OnyxRound.DISAGREE, fields.root);
@@ -145,7 +146,7 @@ contract OnyxBudgetShortTest is OnyxDisputesTest {
         _reveal(m2, SALT2, OTHER);
         _reveal(m3, salt3, WRONG);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         for (uint256 i = 0; i < 6; i++) {
             _commitVR(vv[i], m1, OnyxRound.AGREE, bytes32(0));
             _commitVR(vv[i], m2, OnyxRound.DISAGREE, fields.root);
@@ -206,7 +207,7 @@ contract OnyxBudgetShortTest is OnyxDisputesTest {
         _reveal(m1, SALT1, fields.root);
         _reveal(mc, saltc, OTHER);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         for (uint256 i = 0; i < 3; i++) {
             _commitVR(vals[i], m1, OnyxRound.AGREE, bytes32(0));
             _commitVR(vals[i], mc, OnyxRound.DISAGREE, fields.root);
@@ -312,7 +313,7 @@ contract OnyxBudgetShortTest is OnyxDisputesTest {
         _reveal(m1, SALT1, fields.root);
         _reveal(m2, SALT2, OTHER);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         for (uint256 i = 0; i < 6; i++) {
             _commitVR(vv[i], m1, OnyxRound.AGREE, bytes32(0));
             _commitVR(vv[i], m2, OnyxRound.DISAGREE, fields.root);
@@ -378,7 +379,8 @@ contract OnyxShardReservationTest is OnyxSettlementFixture {
             50,
             1_000,
             1_000,
-            500
+            500,
+            IOnyxBeaconStore(address(beacons))
         );
         usdc.approve(address(s2), type(uint256).max);
         for (uint256 i = 0; i < 3; i++) {

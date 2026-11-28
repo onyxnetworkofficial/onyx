@@ -12258,3 +12258,82 @@ async fn bulk_up_1_refused_uploads_are_capped_per_address_before_any_chain_read(
     }
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// `GET uri` on the read routes, as a remote client (what
+/// [`crate::client_limited`] sets) or as a caller on the host (`None`).
+async fn list_from(
+    app: &Router,
+    uri: &str,
+    client: Option<&str>,
+) -> (StatusCode, Option<String>, Option<String>) {
+    let mut r = Request::get(uri).body(Body::empty()).expect("ok");
+    if let Some(c) = client {
+        r.extensions_mut().insert(ClientKey(c.to_string()));
+    }
+    status_code_of(app.clone().oneshot(r).await.expect("ok")).await
+}
+
+/// THREATS BULK-LIST-1: the whole list costs about 0.2 s of a core on the
+/// live node (300 times a health answer), so one remote address gets
+/// [`WHOLE_LISTS_PER_MINUTE`] of them; its pages, other addresses and the
+/// host are not held back, and every build gives its turn back.
+#[tokio::test]
+async fn bulk_list_1_the_whole_list_is_limited_per_address_and_pages_are_not() {
+    let w = world();
+    let app = routes(w.store.clone());
+    let a = Some("203.0.113.1");
+    for _ in 0..WHOLE_LISTS_PER_MINUTE {
+        assert_eq!(list_from(&app, "/v1/bulk", a).await.0, StatusCode::OK);
+    }
+    let (s, c, after) = list_from(&app, "/v1/bulk", a).await;
+    assert_eq!(
+        (s, c.as_deref(), after.as_deref()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("rate_limited"),
+            Some("5")
+        )
+    );
+    assert_eq!(
+        list_from(&app, "/v1/bulk?limit=5", a).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        list_from(&app, "/v1/bulk", Some("203.0.113.2")).await.0,
+        StatusCode::OK
+    );
+    for _ in 0..=WHOLE_LISTS_PER_MINUTE {
+        assert_eq!(list_from(&app, "/v1/bulk", None).await.0, StatusCode::OK);
+    }
+    assert_eq!(w.store.list_builds.available_permits(), LIST_BUILDS);
+}
+
+/// THREATS BULK-LIST-1: while the whole list is being built, another one
+/// waits [`LIST_WAIT`] for its turn and is then told to try again (a passing
+/// 503); a page is answered meanwhile.
+#[tokio::test(start_paused = true)]
+async fn bulk_list_1_a_whole_list_waits_its_turn_then_passes() {
+    let w = world();
+    let app = routes(w.store.clone());
+    let held = w
+        .store
+        .list_builds
+        .clone()
+        .try_acquire_owned()
+        .expect("free");
+    let (s, c, after) = list_from(&app, "/v1/bulk", None).await;
+    assert_eq!(
+        (s, c.as_deref(), after.as_deref()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("overloaded"),
+            Some("5")
+        )
+    );
+    assert_eq!(
+        list_from(&app, "/v1/bulk?limit=5", None).await.0,
+        StatusCode::OK
+    );
+    drop(held);
+    assert_eq!(list_from(&app, "/v1/bulk", None).await.0, StatusCode::OK);
+}

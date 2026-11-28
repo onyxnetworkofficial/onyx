@@ -65,6 +65,7 @@ mod tests {
             signed_book: None,
             disputes: None,
             round_library: None,
+            beacon_store: None,
             raw: json!({}),
         }
     }

@@ -146,7 +146,7 @@ fn build(o: &Opts) -> Result<(ApiState, Hash32, String, String), Box<dyn std::er
         min_bond: 1_000,
         validator_set_root: set.root(),
         canary_commit: canary_commit(&[], &salt).ok_or("canary list")?,
-        beacon_height: 201,
+        beacon_round: 201,
         validation: ValidationConfig {
             verdict_commit_close: 300,
             verdict_reveal_close: 400,

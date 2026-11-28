@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {OnyxLedger, IERC20Min} from "./OnyxLedger.sol";
+import {IOnyxBeaconStore} from "./OnyxBeaconStore.sol";
 import {OnyxMerkle} from "./OnyxMerkle.sol";
 import {OnyxRound} from "./OnyxRound.sol";
 import {OnyxSig} from "./OnyxSig.sol";
@@ -28,7 +29,8 @@ contract OnyxSettlementExt is OnyxLedger {
         uint64 unbondDelay_,
         uint128 minValidatorStake_,
         uint128 minCoordinatorBond_,
-        uint128 canarySlash_
+        uint128 canarySlash_,
+        IOnyxBeaconStore beacon_
     )
         OnyxLedger(
             token_,
@@ -38,7 +40,8 @@ contract OnyxSettlementExt is OnyxLedger {
             unbondDelay_,
             minValidatorStake_,
             minCoordinatorBond_,
-            canarySlash_
+            canarySlash_,
+            beacon_
         )
     {
         _self = address(this);
@@ -92,6 +95,17 @@ contract OnyxSettlementExt is OnyxLedger {
         }
         _canariesDone(r);
         emit CanariesOpened(id, list.length);
+    }
+
+    /// @notice The stake of `who` a panel requested at block `anchor` counts (THREATS
+    /// BCN-SEAT-1): its stake without the top-ups made at or after `anchor`. Every top-up within
+    /// a draw window of the one before is counted together, so those after the request are all
+    /// left out (and one just before them too: never more stake than was there).
+    function panelStakeOf(address who, uint64 anchor) external view returns (uint128) {
+        uint128 s = validators[who].stake;
+        TopUp storage t = _topUps[who];
+        if (t.atBlock < anchor) return s;
+        return t.amount < s ? s - t.amount : 0;
     }
 
     /// @notice What a canary address signs (EIP-191) to be listed in `openCanaries` for
@@ -184,14 +198,43 @@ contract OnyxSettlementExt is OnyxLedger {
         ) {
             revert WrongPhase();
         }
+        // ADR-0068: with no seed at the canary deadline nothing was sampled and nothing can be
+        // (verdict commits closed before this block), so the round is voided and nobody is
+        // slashed (M6-L34-F4). The 256-block wait of the block-hash beacon is gone.
         if (r.seed == bytes32(0)) {
-            if (block.number - r.cfg.beaconHeight > BEACON_WINDOW) {
-                _voidRound(id, r);
-                return;
-            }
-            revert WrongPhase();
+            _voidRound(id, r);
+            return;
         }
         _missCanaries(id, r);
+    }
+
+    /// @notice Fix the sampling seed from the round's drand round in the beacon store (ADR-0068).
+    /// If nobody delivered that round and drew in time, the round is voided. Bonds come back per
+    /// shard with `refundVoidedShard`, so no call has to touch every commit (M6-F7).
+    /// A seed drawn at or after `pendingClose` would be useless (nothing can settle any more),
+    /// so the round is voided then too: an unseeded round ends the same way whichever of
+    /// `drawSeed` and `voidShard` runs first (M6-L35-F2).
+    /// A coordinator that named a drand round still not due when the draw window ends made the
+    /// round undrawable itself: that void costs it one `canarySlash` (ADR-0068, review 2).
+    function drawSeed(uint64 id) external {
+        Round storage r = _round(id);
+        if (r.voided || r.seed != bytes32(0)) revert WrongPhase();
+        // A seed drawn too late would leave no real verdict window (one block at worst), and
+        // the caller could choose between a near-verdictless settlement and a void. Void unless
+        // at least `MIN_VERDICT_WINDOW` blocks remain (M6-L36-F6, M6-L37-F2); this also covers
+        // a drand round nobody delivered in time and `pendingClose` (M6-L35-F2).
+        if (uint256(block.number) + MIN_VERDICT_WINDOW > r.cfg.validation.verdictCommitClose) {
+            _voidRound(id, r);
+            return;
+        }
+        // ADR-0068: the round's drand value from the store, bound to this chain, this contract,
+        // this kind of draw and this round. It reverts until somebody delivered the round there;
+        // there is one value for a round, so the caller chooses nothing.
+        r.seed = OnyxRound.seed(
+            r.tag,
+            beacon.seedFor(r.cfg.beaconRound, address(this), "sampling", bytes32(uint256(id)))
+        );
+        emit SeedDrawn(id, r.seed);
     }
 
     /// @notice Leave the active set. The stake stays slashable until `unbondAt`, which is at

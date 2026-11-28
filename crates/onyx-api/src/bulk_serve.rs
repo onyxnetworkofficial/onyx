@@ -119,6 +119,17 @@ const MAX_WITHDRAWN: usize = 100_000;
 pub const CATALOG_CHECKPOINT: u64 = 32;
 /// Old-catalog rebuilds at once (`GET /v1/bulk/catalogs/...`).
 const MAX_REBUILDS: usize = 2;
+/// Whole-list answers (`GET /v1/bulk` without `limit`) one address may ask
+/// for in a minute. One costs about 0.2 s of a core at about 9,000 datasets
+/// (3.3 MB; a health answer costs under 1 ms), so the bulk answers a minute
+/// alone would let one address fill a small host (THREATS BULK-LIST-1). A
+/// page (`limit=`, at most [`MAX_LIST_PAGE`]) is not counted here.
+pub const WHOLE_LISTS_PER_MINUTE: u32 = 12;
+/// Whole-list answers built at once, off the async threads: a flood of them
+/// takes one core at most, and every other route keeps answering.
+const LIST_BUILDS: usize = 1;
+/// How long a whole-list answer waits for its turn; then a passing 503.
+const LIST_WAIT: Duration = Duration::from_secs(10);
 /// Catalog file reads at once (`GET /v1/bulk/catalogs/{publisher}/files`,
 /// at most `MAX_FILES_BYTES` each; ADR-0059 amendment 3, review CAT-HIST-R1
 /// finding 6: apart from the rebuilds uploads need).
@@ -977,6 +988,8 @@ pub struct BulkStore {
     /// a step; review CAT-DIFF-R1 M1, L3).
     old_body: Mutex<BTreeMap<String, (u64, Arc<CatalogBody>)>>,
     rebuilds: Arc<tokio::sync::Semaphore>,
+    /// Whole-list answers being built ([`LIST_BUILDS`], THREATS BULK-LIST-1).
+    list_builds: Arc<tokio::sync::Semaphore>,
     /// Encoded catalog and manifest answers (SERVE-WRITE-2).
     answers: Mutex<AnswerBook>,
     file_reads: Arc<tokio::sync::Semaphore>,
@@ -1216,6 +1229,7 @@ impl BulkStore {
             catalogs: RwLock::new(BTreeMap::new()),
             old_body: Mutex::new(BTreeMap::new()),
             rebuilds: Arc::new(tokio::sync::Semaphore::new(MAX_REBUILDS)),
+            list_builds: Arc::new(tokio::sync::Semaphore::new(LIST_BUILDS)),
             answers: Mutex::new(AnswerBook::default()),
             file_reads: Arc::new(tokio::sync::Semaphore::new(MAX_FILE_READS)),
             catalog_bytes: Mutex::new(BTreeMap::new()),
@@ -2202,6 +2216,13 @@ impl BulkStore {
         // The links index builds for the new catalog now, never at a read
         // (ADR-0059 amendment 6 item 5).
         self.succ_queue(&publisher);
+        // One line a taken catalog: a 2xx then leaves a trace (THREATS
+        // PUB-CAT-1: a catalog answered 2xx and held left none).
+        eprintln!(
+            "bulk: took catalog {n} of {publisher}: {} leaves, root {}",
+            status["leaves"],
+            status["root"].as_str().unwrap_or("?")
+        );
         Ok((StatusCode::CREATED, status))
     }
 
@@ -4992,16 +5013,62 @@ async fn list(
     client: Option<Extension<ClientKey>>,
     RawQuery(q): RawQuery,
 ) -> Response {
+    let remote = client.as_ref().map(|Extension(c)| c.0.clone());
     let r = async {
         limited(&store, client)?;
         let q = parse_list_query(q.as_deref())?;
-        let links = store.replaces_all();
-        store.list_with(&q, &links)
+        if q.limit.is_some() {
+            let links = store.replaces_all();
+            return store.list_with(&q, &links);
+        }
+        // The whole list (THREATS BULK-LIST-1): counted apart for a remote
+        // address, and built off the async threads, one at a time.
+        if let Some(c) = remote {
+            whole_list_limited(&store, &c)?;
+        }
+        let permit = tokio::time::timeout(LIST_WAIT, store.list_builds.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded",
+                    "whole-list answers in progress; try again shortly, or page with limit=",
+                )
+                .with_header("retry-after", "5".into())
+            })?
+            .map_err(|_| internal("list builds"))?;
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let links = s.replaces_all();
+            s.list_with(&q, &links)
+        })
+        .await
+        .map_err(|_| internal("list task"))?
     }
     .await;
     match r {
         Ok(v) => no_store(StatusCode::OK, v),
         Err(e) => e.into_response(),
+    }
+}
+
+/// [`WHOLE_LISTS_PER_MINUTE`] for one remote address (and its wider IPv6
+/// prefixes, as [`rate_scopes`]), apart from the bulk answers a minute.
+fn whole_list_limited(store: &BulkStore, client: &str) -> Result<(), ApiError> {
+    let scopes: Vec<(String, u32)> = rate_scopes(client, WHOLE_LISTS_PER_MINUTE)
+        .into_iter()
+        .map(|(k, n)| (format!("bulk-list:{k}"), n))
+        .collect();
+    if store.rate.take_attempts(&scopes) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("the whole dataset list at most {WHOLE_LISTS_PER_MINUTE} times a minute from one address; page it with limit= and after="),
+        )
+        .with_header("retry-after", "5".into()))
     }
 }
 

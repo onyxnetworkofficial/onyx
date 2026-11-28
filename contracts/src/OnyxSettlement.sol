@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {OnyxCommit} from "./OnyxCommit.sol";
 import {OnyxLedger, IERC20Min, IDisputesBinding} from "./OnyxLedger.sol";
+import {IOnyxBeaconStore} from "./OnyxBeaconStore.sol";
 import {OnyxMerkle} from "./OnyxMerkle.sol";
 import {OnyxRound} from "./OnyxRound.sol";
 import {OnyxSettlementExt} from "./OnyxSettlementExt.sol";
@@ -14,7 +15,7 @@ import {OnyxSig} from "./OnyxSig.sol";
 /// every bond and reward in escrow and pays out by pull withdrawals.
 ///
 /// M6 loop 1 scope: bonded validator registry with locks and unbonding; coordinator bond;
-/// reward pool; round lifecycle (open, signed commit, reveal); beacon seed from blockhash;
+/// reward pool; round lifecycle (open, signed commit, reveal); beacon seed from a drand round;
 /// verdict commit and reveal; canary opening with a deadline; finalization of unanimous,
 /// undisputed, canary-free shards with at least one assigned Agree; voiding of shards still
 /// pending at `pendingClose`; finalized-root registry with Merkle row proofs. Disputed shards
@@ -40,7 +41,8 @@ contract OnyxSettlement is OnyxLedger {
         uint64 unbondDelay_,
         uint128 minValidatorStake_,
         uint128 minCoordinatorBond_,
-        uint128 canarySlash_
+        uint128 canarySlash_,
+        IOnyxBeaconStore beacon_
     )
         OnyxLedger(
             token_,
@@ -50,7 +52,8 @@ contract OnyxSettlement is OnyxLedger {
             unbondDelay_,
             minValidatorStake_,
             minCoordinatorBond_,
-            canarySlash_
+            canarySlash_,
+            beacon_
         )
     {
         ext = address(
@@ -62,7 +65,8 @@ contract OnyxSettlement is OnyxLedger {
                 unbondDelay_,
                 minValidatorStake_,
                 minCoordinatorBond_,
-                canarySlash_
+                canarySlash_,
+                beacon_
             )
         );
     }
@@ -89,6 +93,10 @@ contract OnyxSettlement is OnyxLedger {
         Validator storage v = validators[msg.sender];
         if (v.unbondAt != 0) revert Locked();
         v.stake += amount;
+        // THREATS BCN-SEAT-1: every top-up inside one draw window is counted together.
+        TopUp storage t = _topUps[msg.sender];
+        t.amount = (block.number <= t.atBlock + OnyxRound.DRAW_WINDOW ? t.amount : 0) + amount;
+        t.atBlock = uint64(block.number);
         if (v.stake < minValidatorStake) revert BondTooLow();
         if (!v.active) {
             if (_members.length >= MAX_VALIDATORS) _evictLowest(msg.sender, v.stake);
@@ -201,6 +209,7 @@ contract OnyxSettlement is OnyxLedger {
         if (budget > rewardPool || budget > type(uint128).max) revert InsufficientFunds();
         rewardPool -= budget;
         r.exists = true;
+        r.beaconDue = beacon.dueTime(cfg.beaconRound);
         r.budget = uint128(budget);
         _initShards(id, r, shardIds, inits);
         r.tag = OnyxRound.roundTag(domain, ledgerId(), id, r.cfg, shardIds);
@@ -262,7 +271,9 @@ contract OnyxSettlement is OnyxLedger {
     /// at the canary density), as Rust's `Round::open` and `validators_deterred` (M6-F3); and
     /// the dispute settings pass Rust's `DisputeConfig::is_valid` (M5-L46-F3).
     function _checkConfig(OnyxRound.RoundConfig calldata c) internal view {
-        if (!OnyxRound.roundConfigValid(c, block.number)) revert BadConfig();
+        if (!OnyxRound.roundConfigValid(c, block.number, _clock(), beacon.dueTime(c.beaconRound))) {
+            revert BadConfig();
+        }
     }
 
     /// @notice Round tag of an open round (miners sign over it).
@@ -281,7 +292,12 @@ contract OnyxSettlement is OnyxLedger {
         bytes calldata sig
     ) external nonReentrant {
         Round storage r = _round(id);
-        if (r.voided || block.number >= r.cfg.commitClose) revert WrongPhase();
+        // ADR-0068 (review 2): no commit once the reveals are shut by the seed or by the drand
+        // round's time; such a commit could never be revealed and its bond would only burn.
+        if (
+            r.voided || block.number >= r.cfg.commitClose || r.seed != bytes32(0)
+                || _clock() + OnyxRound.BEACON_MARGIN >= r.beaconDue
+        ) revert WrongPhase();
         Shard storage s = _shard(id, shard);
         if (bond < r.cfg.minBond) revert BondTooLow();
         if (commitHash == bytes32(0)) revert BadCommit();
@@ -313,7 +329,13 @@ contract OnyxSettlement is OnyxLedger {
         bytes32 salt
     ) external {
         Round storage r = _round(id);
-        if (r.voided || block.number < r.cfg.commitClose || block.number >= r.cfg.revealClose) {
+        // ADR-0068: no reveal once the round's drand value can exist (by the store's clock, with
+        // a margin; amendment 2) or has been used: a miner cannot wait for the seed before it
+        // reveals.
+        if (
+            r.voided || block.number < r.cfg.commitClose || block.number >= r.cfg.revealClose
+                || r.seed != bytes32(0) || _clock() + OnyxRound.BEACON_MARGIN >= r.beaconDue
+        ) {
             revert WrongPhase();
         }
         Shard storage s = _shard(id, shard);
@@ -328,32 +350,6 @@ contract OnyxSettlement is OnyxLedger {
         c.revealed = true;
         s.reveals.push(Reveal({miner: miner, root: fields.root, binding: binding}));
         emit Revealed(id, shard, miner, fields.root);
-    }
-
-    /// @notice Fix the sampling seed from blockhash(beaconHeight). If nobody did so within the
-    /// 256-block window the beacon is gone: the round is voided. Bonds come back per shard with
-    /// `refundVoidedShard`, so no call has to touch every commit (M6-F7).
-    /// A seed drawn at or after `pendingClose` would be useless (nothing can settle any more),
-    /// so the round is voided then too: an unseeded round ends the same way whichever of
-    /// `drawSeed` and `voidShard` runs first (M6-L35-F2).
-    function drawSeed(uint64 id) external {
-        Round storage r = _round(id);
-        if (r.voided || r.seed != bytes32(0)) revert WrongPhase();
-        uint64 h = r.cfg.beaconHeight;
-        if (block.number <= h) revert WrongPhase();
-        // A seed drawn too late would leave no real verdict window (one block at worst), and
-        // the caller could choose between a near-verdictless settlement and a void. Void unless
-        // at least `MIN_VERDICT_WINDOW` blocks remain (M6-L36-F6, M6-L37-F2); this also covers a
-        // lapsed beacon and `pendingClose` (M6-L35-F2).
-        if (
-            block.number - h > BEACON_WINDOW
-                || uint256(block.number) + MIN_VERDICT_WINDOW > r.cfg.validation.verdictCommitClose
-        ) {
-            _voidRound(id, r);
-            return;
-        }
-        r.seed = OnyxRound.seed(r.tag, blockhash(h));
-        emit SeedDrawn(id, r.seed);
     }
 
     /// @notice Commit a verdict on (shard, miner). Only members of the round's snapshot who are

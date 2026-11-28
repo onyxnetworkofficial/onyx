@@ -18,6 +18,32 @@ interface IFiatToken {
         external;
     function name() external view returns (string memory);
     function version() external view returns (string memory);
+    function transfer(address to, uint256 value) external returns (bool);
+    function transferWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes memory signature
+    ) external;
+}
+
+/// ADR-0069 draft 3: the least a per-shard forwarder needs, for the fork test only: created
+/// later by CREATE2 at an address that was paid before, it moves what it holds on.
+contract ForkSweeper {
+    IFiatToken internal immutable token;
+    address internal immutable to;
+
+    constructor(IFiatToken token_, address to_) {
+        token = token_;
+        to = to_;
+    }
+
+    function pull() external {
+        token.transfer(to, token.balanceOf(address(this)));
+    }
 }
 
 /// Self-settle (ADR-0026) on the real Base Sepolia USDC bytecode, in a local fork. Runs only when
@@ -104,6 +130,35 @@ contract OnyxRevenueForkTest is Test {
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
         sig = abi.encodePacked(r, s, v);
+    }
+
+    /// ADR-0069 draft 3, "Before any code" item 2: a payment authorized to an address with no
+    /// code yet lands there (a token balance needs no code, and EIP-3009 calls no recipient),
+    /// whoever submits it, as the public facilitator does; a contract made later at that address
+    /// by CREATE2 moves it on.
+    function test_Fork_ADR0069_ACodelessAddressReceivesAnAuthorizedPayment() public {
+        bytes32 salt = keccak256("onyx fork forwarder");
+        bytes memory init =
+            abi.encodePacked(type(ForkSweeper).creationCode, abi.encode(usdc, treasury));
+        address fwd = vm.computeCreate2Address(salt, keccak256(init), address(this));
+        assertEq(fwd.code.length, 0);
+        (OnyxRevenue.Authorization memory a, bytes memory sig) =
+            _sign(PAYER_KEY, fwd, 4_000, keccak256("fork adr-0069"));
+        vm.prank(address(0xFAC));
+        usdc.transferWithAuthorization(
+            a.from, fwd, a.value, a.validAfter, a.validBefore, a.nonce, sig
+        );
+        assertEq(usdc.balanceOf(fwd), 4_000);
+        assertEq(fwd.code.length, 0, "paid, and still no code");
+        address made;
+        assembly ("memory-safe") {
+            made := create2(0, add(init, 32), mload(init), salt)
+        }
+        assertEq(made, fwd);
+        uint256 before = usdc.balanceOf(treasury);
+        ForkSweeper(fwd).pull();
+        assertEq(usdc.balanceOf(treasury) - before, 4_000);
+        assertEq(usdc.balanceOf(fwd), 0);
     }
 
     function test_Fork_TokenIsUsdcVersion2() public view {

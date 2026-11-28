@@ -222,6 +222,8 @@ on chain. Out of scope here: pricing, store on first use, deposits and availabil
 ### Routes
 `GET /v1/bulk?q=&limit=&after=&fresh=&sort=` (every dataset, or those whose `publisher/dataset`
 holds every word of `q`, `limit` at a time in id order, `after` the `next` of the page before;
+without `limit` the whole list, which one address may ask for 12 times a minute and which is
+built one at a time, off the threads that answer other routes: THREATS BULK-LIST-1;
 `total` counts the matches; a word of `q` that is a common asset name also finds the datasets
 with that asset's id as a whole word, so `q=bitcoin` finds `btc.mvrv` and not `wbtc.mvrv`, and the
 answer's `assets` says which names were read so; a search lists the datasets whose asset, the

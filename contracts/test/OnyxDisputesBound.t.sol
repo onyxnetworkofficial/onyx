@@ -6,6 +6,7 @@ import {OnyxCommit} from "../src/OnyxCommit.sol";
 import {OnyxDisputes} from "../src/OnyxDisputes.sol";
 import {OnyxLedger} from "../src/OnyxLedger.sol";
 import {OnyxRound} from "../src/OnyxRound.sol";
+import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
 import {OnyxSig} from "../src/OnyxSig.sol";
 
 /// The dispute game at the contract's bounds (128 validators, 32 reveals per shard): every
@@ -56,7 +57,7 @@ contract OnyxDisputesBoundTest is OnyxSettlementFixture {
             _reveal(ms[j], keccak256(abi.encodePacked("s", j)), fields.root);
         }
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
     }
 
     /// Worst case for judging: all 128 members gave a wrong Disagree on all 32 reveals (4,096
@@ -92,6 +93,7 @@ contract OnyxDisputesBoundTest is OnyxSettlementFixture {
         bytes32 id = dsp.openRerun(ID, shard);
         emit log_named_uint("openRerun", g - gasleft());
         vm.roll(block.number + 1);
+        _deliverPanel(id, 0);
         g = gasleft();
         dsp.draw(id);
         emit log_named_uint("draw, 128 members, none eligible", g - gasleft());
@@ -127,6 +129,7 @@ contract OnyxDisputesBoundTest is OnyxSettlementFixture {
         _toMinersAndVeto();
         bytes32 id = dsp.openRerun(ID, shard);
         vm.roll(block.number + 1);
+        _deliverPanel(id, 0);
         uint256 g = gasleft();
         dsp.draw(id);
         uint256 drawGas = g - gasleft();
@@ -187,6 +190,7 @@ contract OnyxDisputesBoundTest is OnyxSettlementFixture {
         _toMinersAndVeto();
         bytes32 id = dsp.openRerun(ID, shard);
         vm.roll(block.number + 1);
+        _deliverPanel(id, 0);
         dsp.draw(id);
         (address[] memory p, uint64 at,,) = dsp.panel(id, 0);
         assertEq(p.length, 63);
@@ -224,7 +228,7 @@ contract OnyxDisputesBoundTest is OnyxSettlementFixture {
         _reveal(m1, SALT1, fields.root);
         _reveal(m2, SALT2, fields.root);
         vm.roll(base + 202);
-        st.drawSeed(ID);
+        OnyxSettlementExt(address(st)).drawSeed(ID);
         bytes32 seed = st.seedOf(ID);
         address[2] memory mm = [m1, m2];
         for (uint256 j = 0; j < 2; j++) {

@@ -7,7 +7,7 @@
 //!    ‖ round_tag ‖ beacon)`, the settlement contract's form (ADR-0022 item 5,
 //!    M6-G4). The tag already binds the round id, the validator set root and
 //!    the shard ids; the reveals are fixed when the round closes, before the
-//!    beacon, the block hash at `beacon_height`.
+//!    beacon, the value of drand round `beacon_round` (ADR-0068).
 //! 3. Assignment: member `v` checks reveal `(shard, miner)` iff the first 8
 //!    bytes of `keccak256(seed ‖ v ‖ shard ‖ miner)` fall below the rate.
 //! 4. Validators recompute and commit, then reveal, a signed verdict bound to
@@ -74,21 +74,18 @@ pub const MIN_PENDING_GAP: u64 = 100;
 pub const MIN_VERDICT_WINDOW: u64 = 20;
 
 /// The seed can be drawn at no fewer than this many heights: a round must have
-/// `beacon_height + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= verdict_commit_close`.
+/// `reveal_close + MIN_VERDICT_WINDOW + MIN_DRAW_SLACK <= verdict_commit_close`.
 /// Same value as `OnyxSettlement.MIN_DRAW_SLACK` (M6-L44-F3).
 pub const MIN_DRAW_SLACK: u64 = 10;
 
-/// The chain keeps block hashes for this many blocks only (`blockhash`).
-pub const BEACON_WINDOW: u64 = 256;
-
 /// True if drawing the seed at height `at` voids the round instead, exactly as
-/// `OnyxSettlement.drawSeed` decides: the beacon block is no longer readable, or
-/// fewer than [`MIN_VERDICT_WINDOW`] heights would remain for verdict commits.
-/// Rust and the contract agree on void through this rule (M6-L44-F3, vector
-/// `seedDraw` in fixtures/settlement/vectors.json).
-pub fn seed_draw_voids(beacon_height: u64, verdict_commit_close: u64, at: u64) -> bool {
-    at.saturating_sub(beacon_height) > BEACON_WINDOW
-        || at.saturating_add(MIN_VERDICT_WINDOW) > verdict_commit_close
+/// `OnyxSettlement.drawSeed` decides: fewer than [`MIN_VERDICT_WINDOW`] heights
+/// would remain for verdict commits. A drand value does not expire, so the
+/// 256-block rule of the block-hash beacon is gone (ADR-0068). Rust and the
+/// contract agree on void through this rule (M6-L44-F3, vector `seedDraw` in
+/// fixtures/settlement/vectors.json).
+pub fn seed_draw_voids(verdict_commit_close: u64, at: u64) -> bool {
+    at.saturating_add(MIN_VERDICT_WINDOW) > verdict_commit_close
 }
 
 /// Bonded validators, snapshotted before the round's beacon.
@@ -147,7 +144,7 @@ impl ValidatorSet {
 /// round_tag ‖ beacon)`, byte for byte the contract's `OnyxRound.seed`
 /// (ADR-0022 item 5, M6-G4). The tag binds the round id, the validator set
 /// root (checked against the members in [`Validation::new`]) and the shard
-/// ids; the reveals are fixed before the beacon block, so a validator that
+/// ids; the reveals are fixed before the drand round exists (ADR-0068), so a validator that
 /// runs this code checks exactly the tasks the contract judges.
 pub fn sample_seed(round_tag: &Hash32, beacon: &Hash32) -> Hash32 {
     let mut b = b"onyx-seed-evm-v1".to_vec();
@@ -320,7 +317,7 @@ pub fn canary_commit(canaries: &[Canary], salt: &Hash32) -> Option<Hash32> {
 /// opens, never chosen at validation time (L24-F3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidationConfig {
-    /// Verdict commits accepted while `beacon_height <= now < verdict_commit_close`.
+    /// Verdict commits accepted while `reveal_close <= now < verdict_commit_close`.
     pub verdict_commit_close: u64,
     /// Verdict reveals accepted while `verdict_commit_close <= now < verdict_reveal_close`.
     pub verdict_reveal_close: u64,
@@ -604,8 +601,8 @@ impl<R: RuleSet> Validation<R> {
     /// outcome, tag, canary commitment, validation rules, specs, known miners
     /// and the validator set root it fixed when it opened; `validators` must
     /// hash to that root (L23-F2). The seed is computed here from the beacon,
-    /// the block hash at the round's `beacon_height` (read from the chain in
-    /// M6), and recorded in `ledger`, which must be the ledger that opened the
+    /// the seed the beacon store gives for the round's `beacon_round` (read
+    /// from the chain, ADR-0068), and recorded in `ledger`, which must be the ledger that opened the
     /// round: one validation per round (L24-F3). Canary freshness uses the
     /// known miners that ledger recorded, never a copy the caller brings
     /// (L25-F4); this round's committers and validators become known to later
@@ -626,10 +623,10 @@ impl<R: RuleSet> Validation<R> {
         if !fees_covered_by_bond(rc.min_bond, cfg.validator_fee, validators.members().count()) {
             return Err(ValidationError::FeesExceedBond);
         }
-        if now < rc.beacon_height {
+        if now < rc.reveal_close {
             return Err(ValidationError::WrongPhase);
         }
-        if seed_draw_voids(rc.beacon_height, cfg.verdict_commit_close, now) {
+        if seed_draw_voids(cfg.verdict_commit_close, now) {
             return Err(ValidationError::SeedTooLate);
         }
         let seed = sample_seed(&round.tag(), &beacon);

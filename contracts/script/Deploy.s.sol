@@ -5,6 +5,8 @@ import {Script} from "forge-std/Script.sol";
 import {OnyxDisputes} from "../src/OnyxDisputes.sol";
 import {OnyxSettlement, IERC20Min} from "../src/OnyxSettlement.sol";
 import {OnyxSettlementExt} from "../src/OnyxSettlementExt.sol";
+import {IOnyxBeaconStore, OnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
+import {OnyxDevBeaconStore} from "../src/OnyxDevBeaconStore.sol";
 import {MockUSDC} from "../test/mocks/MockUSDC.sol";
 
 /// @notice Deploys a test token (MockUSDC, free mint, testnet only), OnyxDisputes and
@@ -118,7 +120,14 @@ contract Deploy is Script {
             p.unbondDelay,
             p.minValidatorStake,
             p.minCoordinatorBond,
-            p.canarySlash
+            p.canarySlash,
+            // ADR-0068: the store of checked drand rounds on a real network; on a local chain
+            // (no drand round belongs to its clock) the store a rehearsal sets itself.
+            IOnyxBeaconStore(
+                block.chainid == ANVIL
+                    ? address(new OnyxDevBeaconStore())
+                    : address(new OnyxBeaconStore())
+            )
         );
         disputes.bind(OnyxSettlementExt(address(settlement)));
     }

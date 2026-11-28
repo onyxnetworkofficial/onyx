@@ -1,6 +1,7 @@
 //! Round lifecycle. Phase order fixed in M0; commit-reveal in M3, ledger in M4,
 //! challenges in M5.
 
+pub mod beacon;
 pub mod cas;
 pub mod cast_chain;
 pub mod corrections;
