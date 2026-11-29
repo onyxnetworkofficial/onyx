@@ -261,6 +261,15 @@ takes only the forwarder of the list in `extra.onyx.list` and checks before sign
 announced and every member registered (`VerifiedPin::check_list`, also in `onyx-check`;
 `rev1_the_client_takes_and_checks_a_metric_list`); each member's recipe and `as_of` stay the
 caller's metric rules. With that the node takes `ONYX_REVENUE_FORWARDERS=on` (with self-settle).
+End to end (2026-11-29): `scripts/forwarder-anvil.sh` (in check-all) deploys `OnyxRevenueV3` on a
+local anvil and runs the Rust code against it: an observation read paid to the contract through
+the token, a list announced once and paid through `settleToList` (1,249 to each of two books after
+the forwarder's kept unit), and the client's on-chain list check. The rehearsal driver deploys
+`OnyxRevenueV3` too (`DeployRevenueV3.s.sol`, after `OnyxRegistry`): on a fork of Base Sepolia
+(2026-11-29, `scripts/demo-testnet.sh fork --dispute --level2`, REHEARSAL PASSED, 221 transactions)
+the metric read was paid to its list forwarder (2,499 booked), the level-2 read to the contract
+itself, a plain facilitator's payment to the list forwarder was swept in by miner 0, who claimed and
+withdrew its share, and the reserve row was sold the same way; deploy 24.3 M gas in 8 transactions.
 Not built yet: a facilitator-mode sweep,
 the deploy of `OnyxRevenueV3` with the new registry, and the facilitator check below.
 

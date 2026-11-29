@@ -456,6 +456,12 @@ pub async fn serve(
     .with_gate(gate.clone())?;
     if let Some(f) = settle {
         state.receipts = f.receipts();
+        // ADR-0069: the reserve read is paid to its candidate list's forwarder.
+        if let Some(pin) = f.forwarders() {
+            state = state
+                .with_forwarders(pin)
+                .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
+        }
     }
     // A public node can fail a read; the indexer is asked again (as round
     // 1's), every 10 s on a live network, for up to 10 minutes.
@@ -554,11 +560,15 @@ pub async fn serve(
             Some(_) => {
                 let m: Value =
                     serde_json::from_str(&std::fs::read_to_string(sd.join("deployment.json"))?)?;
-                PayToPin::from_manifest(&m)?
-                    .check_code(&rpc())
-                    .await?
-                    .select(&pr)?
-                    .clone()
+                let pin = PayToPin::from_manifest(&m)?.check_code(&rpc()).await?;
+                // ADR-0069: only the forwarder derived from the URL built here,
+                // and the list checked on this client's own node.
+                let url = format!("{base_url}/v1/metrics/{RESERVE_METRIC}?subject=entity:okx");
+                let a = pin.select_for(&pr, &url)?.clone();
+                if let Some(list) = pin.paid_list(&a, &url) {
+                    pin.check_list(&rpc(), &list).await?;
+                }
+                a
             }
             None => pr.accepts.first().ok_or("no payment option")?.clone(),
         };
@@ -670,11 +680,12 @@ pub async fn serve(
             )
             .into());
         }
-        // Fork/testnet: the payment landed in OnyxRevenue and was booked to
-        // this shard in the settle transaction itself. The API sent it, so a
-        // lagging public node may not show it yet: read again for a minute.
+        // Fork/testnet: the payment went to the reserve metric's list forwarder
+        // and `settleToList` booked it to this shard in the same transaction;
+        // the new forwarder keeps one unit. The API sent it, so a lagging
+        // public node may not show it yet: read again for a minute.
         if let Some(p) = paid {
-            let price: u128 = accepted.amount.parse()?;
+            let price: u128 = accepted.amount.parse::<u128>()? - 1;
             let mut tries = 0;
             let booked = loop {
                 tries += 1;
@@ -691,7 +702,7 @@ pub async fn serve(
             };
             if booked != price {
                 return Err(format!(
-                    "OnyxRevenue booked {booked} micro-USDC to the reserve shard; want {price}"
+                    "OnyxRevenueV3 booked {booked} micro-USDC to the reserve shard; want {price}"
                 )
                 .into());
             }
@@ -738,7 +749,7 @@ pub async fn serve(
     ));
     if paid.is_some() {
         out.push(format!(
-            "   reserve settle tx {}: OnyxRevenue holds the USDC and booked {} micro-USDC to the reserve shard in the same transaction",
+            "   reserve settle tx {}: {} micro-USDC paid to the reserve metric's list forwarder; settleToList moved it into OnyxRevenueV3 and booked it to the reserve shard in the same transaction (less the one unit the new forwarder keeps)",
             report["settle_tx"].as_str().unwrap_or("?"),
             report["price_micro_usdc"].as_str().unwrap_or("?")
         ));

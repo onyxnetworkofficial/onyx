@@ -5361,7 +5361,29 @@ async fn post_catalog(
             .map_err(|e| bad_request(e.to_string()))?;
         let r = onyx_bulk::wire::hex_field(&v["report"], "report")
             .map_err(|e| bad_request(e.to_string()))?;
-        s.accept_catalog(&c, &r).await
+        let out = s.accept_catalog(&c, &r).await;
+        // THREATS PUB-CAT-1: every catalog answer leaves one line (a 2xx was
+        // seen with no catalog stored and no trace on the node, 2026-11-29).
+        match &out {
+            Ok((st, v)) => eprintln!(
+                "bulk: catalog upload answered {} for catalog {} of {} (root {}, {})",
+                st.as_u16(),
+                v["number"],
+                v["publisher"].as_str().unwrap_or("?"),
+                v["root"].as_str().unwrap_or("?"),
+                if *st == StatusCode::CREATED {
+                    "taken"
+                } else {
+                    "already held"
+                }
+            ),
+            Err(e) => eprintln!(
+                "bulk: catalog upload answered {} {}",
+                e.status.as_u16(),
+                e.code
+            ),
+        }
+        out
     })
     .await
 }

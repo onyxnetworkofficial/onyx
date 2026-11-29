@@ -2,8 +2,10 @@
 
 One command deploys the contracts, funds per-actor keys, runs a real round on Base Sepolia, serves
 the shard with onyx-api, and has a customer pay with x402 and check the row; then it sells a
-reserve row (`btc.entity-reserve`) from a second round behind its serving check (steps 5b and 8). Payments settle
-straight into `OnyxRevenue`, which credits the shard in the same transaction (ADR-0026). The same
+reserve row (`btc.entity-reserve`) from a second round behind its serving check (steps 5b and 8). Payments go
+to `OnyxRevenueV3` (ADR-0069): a metric read is paid to the forwarder of its announced candidate list,
+which `settleToList` moves in and credits in the same transaction (a new forwarder keeps one unit of
+its first payment); an observation read pays the contract itself. The same
 driver as [demo-local.md](demo-local.md), with `--mode fork|testnet`. Testnet only: the driver
 refuses anything but Base Sepolia (84532) or a local anvil fork of it.
 
@@ -18,19 +20,18 @@ so a passing run shows the plan suffices. Customer USDC is minted inside the for
 Circle's master minter. Gated test: `ONYX_DEMO_FORK=1 cargo test --release -p onyx-source-btc
 --test demo_local` (after `cargo build --release -p onyx-source-btc --example demo-local`).
 
-Receipt path (step 6b, REV-11 and REV-4): after the self-settled sale the customer buys the row
-again from a second API instance that uses a standard x402 facilitator (it submits the
-authorization to the token, as x402.org does), with its receipt log in
-`<state>/onyxrevenue-<address>/standard-facilitator/receipts.jsonl` (one directory per deployed
-`OnyxRevenue`, REV-L3-F4). The client pays only after `client::PayToPin` accepted `payTo` from
-`<state>/onyxrevenue-<address>/deployment.json` (written right after the deploy, with the runtime
-code hash and chain id its own node must show). The reporter commits only once the `credit` is in
-the `finalized` block: on the fork the driver mines blocks until it is; on Base Sepolia this adds
-about a quarter hour (REV-L3-F8). The driver stops that API right after it answered (a crash),
-reopens the log from disk, finds the receipt, posts it with `reporter::Reporter` (`credit`, from
-the operator key), checks the shard's book (two sales, per-miner share equal to Rust's
-`revenue::split`), and has miner 0 `claim` and `withdraw`: the USDC it receives must equal its
-share of both sales. `--state-dir` (default `<work>/api-state`; testnet:
+Standard facilitator (step 6b, REV-4, ADR-0069): after the self-settled sale the customer buys the
+row again from a second API instance that uses a standard x402 facilitator (it submits the
+authorization to the token, as x402.org does). The client pays only after `client::PayToPin`
+accepted `payTo` from `<state>/onyxrevenue-<address>/deployment.json` (written right after the
+deploy, with the runtime code hash, the chain id and `revenueForwarders`): `select_for` takes only
+the list forwarder it derives from the URL it built, and `check_list` reads on its own node that the
+list is announced and every member registered. The USDC waits at the forwarder until anyone sweeps
+it: miner 0 sends `sweepList`, the driver checks the shard's book (two sales, the per-miner share of
+this one equal to Rust's `revenue::split`), and miner 0 `claim`s and `withdraw`s: the USDC it
+receives must equal its share of both sales. (`OnyxRevenueV3` has no `credit`.) The deploy order is
+the settlement, `OnyxRegistry` (which fixes each label set's payee), then `DeployRevenueV3.s.sol`.
+`--state-dir` (default `<work>/api-state`; testnet:
 `.onyx-testnet/api-state`, gitignored) holds the journals and the manifest.
 
 Reserve round (steps 5b and 8, ADR-0034 Amendment 1, ROADMAP A2): needs the reserve tail block
@@ -148,13 +149,14 @@ scripts/demo-testnet.sh testnet --plan             # budget, balances; sends not
 scripts/demo-testnet.sh testnet --dispute --yes    # the real run
 scripts/demo-testnet.sh testnet --dispute --yes --sweep   # and return leftover actor ETH
 ```
-Order: build the driver; `--plan` (stops if short); forge deploys `Deploy.s.sol` and
-`DeployRevenue.s.sol` (`--slow`, from a copy of `contracts/` in a temp dir, so no `.env` or
+Order: build the driver; `--plan` (stops if short); forge deploys `Deploy.s.sol`,
+`DeployRegistry.s.sol` and `DeployRevenueV3.s.sol` (`--slow`, from a copy of `contracts/` in a temp dir, so no `.env` or
 broadcast files land in the repo); the driver funds 2 miners and 16 validators with their planned
 ETH and the customer with test USDC, runs round 1 (waiting for real blocks: windows are 40-300
-blocks of 2 s), releases, registers the shard in `OnyxRevenue`, runs the reserve round the same
+blocks of 2 s), releases, registers the shard in `OnyxRevenueV3`, runs the reserve round the same
 way, waits until both roots are in the `finalized` block (about 15-20 minutes on Base Sepolia,
-once), serves and pays, the receipt path (its `credit` waits for finality again), the dispute
+once), serves and pays (the metric's list is announced on chain first), the standard-facilitator
+sale and its sweep, the dispute
 round, then sells the reserve row. Expect about 60-80 minutes in all. Keep the console output
 for the Run page: `... 2>&1 | tee .onyx-testnet/runs/console-<UTC stamp>.log`, then
 `python3 -I scripts/build-testnet-run.py <run log> <console log> <out.json>` (it reads steps 5b
@@ -357,7 +359,9 @@ receipt or the OP Stack oracle) is summed for the budget report. The API's self-
 the same signer (`evm_tx::Sender`).
 
 ## Gaps and limits
-- The shard a payment is credited to is still the operator's choice (THREATS REV-1, narrowed).
+- A metric read pays every shard of its announced list 1/n, and which candidates enter the list is
+  the server's word (THREATS REV-1, narrowed by ADR-0069); a proof or export read pays the shard
+  its URL names.
 - A settle stuck behind a dropped transaction is not fee-bumped (M8-L57-N3).
 - The anvil fork answers `eth_maxPriorityFeePerGas` with 1 gwei, so fork runs pay far more per
   gas than Base Sepolia does; the plan always reads the target node's fees.

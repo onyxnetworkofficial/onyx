@@ -622,6 +622,12 @@ impl<T: JsonRpc> SelfSettle<T> {
         self.revenue
     }
 
+    /// The forwarder pin it settles to (ADR-0069), if any: give the same one
+    /// to `ApiState::with_forwarders`.
+    pub fn forwarders(&self) -> Option<ForwarderPin> {
+        self.forwarders
+    }
+
     /// Settles broadcast but not yet resolved (see [`Self::resolve_pending`]).
     pub fn pending_settles(&self) -> usize {
         self.pending.lock().map_or(0, |p| p.list.len())

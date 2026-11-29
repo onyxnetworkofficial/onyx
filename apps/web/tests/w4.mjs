@@ -102,8 +102,14 @@ export async function w4(browser, base, root, expect) {
 		const h = heavy(urls);
 		expect(sample && h.length === 0, `W4 api: the sample shows and nothing heavy loads before the button (${h.join(', ') || 'none'})`);
 		await p.getByRole('button', { name: 'Check the proof against the pinned root' }).click();
+		const t0 = Date.now();
 		const ok = await p.getByText('Valid against the pinned root').waitFor({ timeout: 120000 }).then(() => true, () => false);
-		expect(ok && urls.filter((u) => HEAVY.wasm.test(u)).length === 1, 'W4 api: the button loads the verifier once and the proof checks');
+		const wasmN = urls.filter((u) => HEAVY.wasm.test(u)).length;
+		// The parts named, so a failure says which one (a gate failed here on 2026-11-29 with no detail).
+		expect(
+			ok && wasmN === 1,
+			`W4 api: the button loads the verifier once and the proof checks (verified: ${ok} after ${Math.round((Date.now() - t0) / 1000)} s; ${wasmN} WASM request(s))`
+		);
 		await ctx.close();
 	}
 	// 4. Every page: history week files only on Data, the input only where its rows are shown

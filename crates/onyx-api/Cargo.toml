@@ -63,6 +63,11 @@ required-features = ["http-client"]
 name = "prepaid-rehearsal"
 required-features = ["http-client"]
 
+# ADR-0069 (THREATS REV-1): the forwarder payments on a local anvil (scripts/forwarder-anvil.sh).
+[[example]]
+name = "forwarder-rehearsal"
+required-features = ["http-client"]
+
 # CL6 (ADR-0056): credits and the relay on a local anvil (scripts/credits-anvil.sh).
 [[example]]
 name = "credits-rehearsal"

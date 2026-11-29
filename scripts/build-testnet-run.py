@@ -206,11 +206,15 @@ def main():
     need(r"checked the answer against its own getFinalizedRoot call; the contract's verifyRow says true", s6, "step 6 verify")
     lev = need(r"verifyRowLeveled says true at proof level (\d+)", s6, "step 6 leveled")
     settle = need(r"settle tx (0x[0-9a-f]{64})", s6, "settle tx")
-    rcpt = need(r"transfer (0x[0-9a-f]{64}) moved (\d+) micro-USDC", s6b, "receipt transfer")
-    cred = need(r"credit tx (0x[0-9a-f]{64}) applied (\d+) of (\d+)", s6b, "credit tx")
+    # ADR-0069: a plain facilitator pays the metric's list forwarder; miner 0 sweeps it in
+    # (OnyxRevenueV3 has no `credit`), then claims and withdraws.
+    rcpt = need(r"transfer (0x[0-9a-f]{64}) moved (\d+) micro-USDC to the metric's list forwarder", s6b, "standard-facilitator transfer")
+    swp = need(r"sweepList tx (0x[0-9a-f]{64})", s6b, "sweep tx")
     wd = need(r"withdrew (\d+) micro-USDC .*? in tx (0x[0-9a-f]{64})", s6b, "miner withdraw")
     if ph["r1.receipt"][-1]["hash"] != wd[2]:
         fail("miner withdraw tx differs between the logs")
+    if not any(t["hash"] == swp[1] for t in ph["r1.receipt"]):
+        fail("the sweep tx is not in the run log's step")
     need(r"root equals the pinned v1 live root; OKX equals the Python recount \(checked\)", s6b, "live data check")
     m7 = need(r"^dispute run \(round (\d+), fixture blocks (\d+)-(\d+), zero starting balances\): miner B revealed a made-up root; (\d+) validator\(s\) disagreed", s7, "step 7")
     pan = need(r"a panel of (\d+) standby validators was drawn; each reran the recipe and voted for the true root", s7, "panel")
@@ -269,7 +273,7 @@ def main():
         if int(r8[1]) != int(r5[1]) or int(r8[2]) != int(r5[1]) or int(r8[5]) != int(r5[4]) or int(r8[6]) != int(r5[3]):
             fail("step 8 round or heights differ from step 5b")
         sale = need(r"OKX unpaid -> (\d+); paid (\d+) micro-USDC with x402 \(self-settled into OnyxRevenue, settled: true\) -> (\d+), ([\d.]+) BTC at block (\d+) \(= the scan's OKX total\), crossCheck ([a-z-]+); the client checked it against its own getFinalizedRoot, verifyRow true, verifyRowLeveled true at level (\d+)", s8, "step 8 sale")
-        r_settle = need(r"reserve settle tx (0x[0-9a-f]{64}): OnyxRevenue holds the USDC and booked (\d+) micro-USDC to the reserve shard in the same transaction", s8, "step 8 settle")
+        r_settle = need(r"reserve settle tx (0x[0-9a-f]{64}): (\d+) micro-USDC paid to the reserve metric's list forwarder; settleToList moved it into OnyxRevenueV3 and booked it to the reserve shard", s8, "step 8 settle")
         if r_settle[2] != sale[2] or int(sale[7]) != int(r8[3]):
             fail("step 8 booked amount or level differs")
         need(r"Binance -> 403 not_cross_checked before any 402", s8, "step 8 Binance")
@@ -316,19 +320,20 @@ def main():
         *([step("r3.settle", "A reserve round settles on chain", f"btc-entity-reserve over blocks {res['blocks']}; {res['verdicts_agree']}/{res['verdicts']} agree; finalized at block {res['finalized_block']}; registered in OnyxRevenue", st["5b"]["pre"] + st["5b"]["lines"], T("r3.setup", "r3.registry", "r3.open", "r3.commit_reveal", "r3.verdicts", "r3.finalize", "r3.revenue"))] if res else []),
         *([step("r1.index", "The API finds the root on chain", f"Blocks {idx['from_block']}..{idx['to_block']} in {idx['get_logs_calls']} eth_getLogs calls; Finalized at block {idx['finalized_block']}; getFinalizedRoot and the held rows agree", st["6a"]["lines"], [])] if idx else []),
         step("r1.serve", "Served, paid with x402, verified", f"{m6[1]} unpaid, {m6[3]} paid; client matched getFinalizedRoot; verifyRow true; verifyRowLeveled true at level {lev[1]}", st["6"]["lines"], T(extra=[("settle", settle[1])])),
-        step("r1.receipt", "A crash keeps the receipt", f"Credit applied {cred[2]} of {cred[3]}; miner withdrew {wd[1]} micro-USDC", st["6b"]["lines"], T("r1.receipt", extra=[("transfer", rcpt[1]), ("credit", cred[1])])),
+        step("r1.receipt", "A plain facilitator, then anyone sweeps", f"{rcpt[2]} micro-USDC sent to the list's forwarder; miner 0 swept it in and withdrew {wd[1]} micro-USDC", st["6b"]["lines"], T("r1.receipt", extra=[("transfer", rcpt[1])])),
         step("r2.dispute", "A cheater is caught", f"{m7[4]} validators disagree; a panel of {pan[1]} votes the true root; the cheater's {dec[4]} USDC bond is taken", st["7"]["pre"] + st["7"]["lines"], T("r2.attest", "r2.open", "r2.commit_reveal", "r2.verdicts", "r2.finalize", "r2.case", "r2.settle")),
         *([step("r3.serve", "A reserve row sold behind its serving check", f"Indexed at level {res['level']}; {res['gate']} cleared it; OKX {res['unpaid_status']} unpaid, {res['paid_status']} paid ({res['price_micro_usdc']} micro-USDC booked to the shard), {res['okx_btc']} BTC = the scan; Binance 403; a forged base refused", st["8"]["lines"], T(extra=[("settle", res["settle_tx"])]))] if res else []),
         step("sweep", "Leftover gas returned", f"{n_sweep} transfers back to the deployer ({sweep[2]} ETH)", [], T("sweep")),
     ]
-    # The receipt step's transactions in the order they happened: transfer, credit, then claim and withdraw.
+    # The step's transactions in the order they happened: the facilitator's transfer, then the
+    # driver's sweep, claim and withdraw.
     rc = next(s for s in steps if s["id"] == "r1.receipt")
-    rc["txs"] = rc["txs"][2:] + rc["txs"][:2]
+    rc["txs"] = rc["txs"][-1:] + rc["txs"][:-1]
 
     contracts = [
         {"name": "OnyxSettlement", "address": meta["settlement"]},
         {"name": "OnyxDisputes", "address": meta["disputes"]},
-        {"name": "OnyxRevenue (x402 payTo)", "address": c2[1]},
+        {"name": "OnyxRevenueV3 (payments go to its per-shard and per-list forwarders)", "address": c2[1]},
         {"name": "USDC (Base Sepolia test token)", "address": c2[2]},
     ]
     for c in contracts:

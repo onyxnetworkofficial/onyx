@@ -60,12 +60,12 @@ use onyx_api::client::{
     ObservationExpect, PayToPin, Window,
 };
 use onyx_api::evm_tx::{Sender, Tx1559};
+use onyx_api::forwarder::ForwarderPin;
 use onyx_api::indexer::{HeldShard, Holdings, Indexer, IndexerConfig, IndexerHealth, ShardStatus};
 use onyx_api::journal::Binding;
 use onyx_api::observation_book::{open_observation_books, Opened};
 use onyx_api::observations::{ObservationFeed, ObservationStore, OBSERVATION_ROUND};
 use onyx_api::receipts::ReceiptLog;
-use onyx_api::reporter::Reporter;
 use onyx_api::roots::{
     decode_finalized_root, get_finalized_root_calldata, ChainRoots, HttpJsonRpc, JsonRpc,
 };
@@ -180,7 +180,7 @@ struct Opts {
     mode: Mode,
     /// Actor keys (fork, testnet): created if missing, 0600, never printed.
     keys: Option<PathBuf>,
-    /// forge's broadcast record of `DeployRevenue` (fork, testnet).
+    /// forge's broadcast record of `DeployRevenueV3` (fork, testnet; ADR-0069).
     revenue_broadcast: Option<PathBuf>,
     /// forge's broadcast record of `DeployRegistry` (ADR-0030): the driver
     /// registers the metric's recipe, attests each shard's preflight before
@@ -1073,8 +1073,18 @@ impl Chain {
                 return Ok(());
             }
             if self.anvil {
+                // In pieces: one `anvil_mine` of many blocks on a fork can
+                // outlast cast's request timeout (fork runs of 2026-11-29).
                 let n = target - 1 - latest;
-                self.run(&["rpc".into(), "anvil_mine".into(), format!("0x{n:x}")])?;
+                if n > 20_000 {
+                    println!("  (mining {n} empty blocks to reach block {target})");
+                }
+                let mut left = n;
+                while left > 0 {
+                    let k = left.min(2_000);
+                    self.run(&["rpc".into(), "anvil_mine".into(), format!("0x{k:x}")])?;
+                    left -= k;
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -1626,8 +1636,20 @@ impl Net {
         Ok(clock)
     }
 
-    fn deliver_beacon(&mut self, round: u64) -> Res<Hash32> {
-        let (coord, st) = (self.coord, self.st());
+    /// Deliver drand round `round` to the store from validator `by` (an
+    /// index into the run's validators), never the coordinator: anyone may
+    /// deliver, so a coordinator that withholds a round it dislikes cannot
+    /// void the round (THREATS BCN-HOLD-1).
+    fn deliver_beacon(&mut self, round: u64, by: usize) -> Res<Hash32> {
+        let st = self.st();
+        let deliverer = self
+            .validators
+            .get(by)
+            .map(|v| v.address)
+            .ok_or("no validator to deliver the drand round")?;
+        if deliverer == self.coord {
+            return Err("the coordinator must not be the one that delivers the drand round".into());
+        }
         let store = parse_addr(&self.chain.call(&st, "beacon()(address)", &[])?)?;
         let value = if self.chain.chain_id == LOCAL_CHAIN_ID {
             let due = beacon::due_time(round);
@@ -1640,7 +1662,7 @@ impl Net {
             }
             let value = keccak256(format!("onyx demo drand round {round}").as_bytes());
             self.chain.send(
-                &coord,
+                &deliverer,
                 &store,
                 "set(uint64,bytes32)",
                 &[round.to_string(), hx(&value)],
@@ -1649,7 +1671,7 @@ impl Net {
         } else {
             let (point, value) = self.drand_round(round)?;
             self.chain.send(
-                &coord,
+                &deliverer,
                 &store,
                 "deliver(uint64,bytes)",
                 &[round.to_string(), format!("0x{}", hex::encode(point))],
@@ -2004,7 +2026,8 @@ impl Net {
             "openCanaries(uint64,(bytes32,address,bytes32)[],bytes32,bytes[])",
             &[r.clone(), "[]".into(), hx(canary_salt), "[]".into()],
         )?;
-        let randomness = self.deliver_beacon(cfg.beacon_round)?;
+        // BCN-HOLD-1: a validator, not the coordinator, delivers the round.
+        let randomness = self.deliver_beacon(cfg.beacon_round, 0)?;
         self.send_st(&coord, "drawSeed(uint64)", std::slice::from_ref(&r))?;
         let seed = parse_h32(&self.chain.call(
             &st,
@@ -2606,6 +2629,8 @@ fn export_node(
     ];
     env.extend(rights_line.clone());
     if paid.is_some() {
+        // ADR-0069: the exported node pays each read to its forwarder, as this run did.
+        env.push("ONYX_REVENUE_FORWARDERS=on".into());
         if let Some(k) = &o.keys {
             env.push(format!(
                 "ONYX_OPERATOR_KEY_FILE={}",
@@ -2629,6 +2654,9 @@ fn export_node(
         rpc_line,
     ];
     service.extend(rights_line);
+    if paid.is_some() {
+        service.push("ONYX_REVENUE_FORWARDERS=on".into());
+    }
     write_private(&dir.join("node.service.env"), &(service.join("\n") + "\n"))?;
     println!("  exported onyx-node inputs to {}", dir.display());
     Ok(())
@@ -2791,6 +2819,14 @@ async fn serve_and_check(
     // Local: a mock facilitator moves nothing. Fork/testnet: the API settles
     // the payment itself into OnyxRevenue and credits the shard (ADR-0026);
     // its receipt log and pending settles are kept on disk (REV-11).
+    // ADR-0069: the forwarder implementation, read from the deployed OnyxRevenueV3.
+    let forwarders = match paid {
+        Some(p) => Some(ForwarderPin {
+            revenue: p.revenue,
+            implementation: forwarder_impl(&rpc(), &p.revenue).await?,
+        }),
+        None => None,
+    };
     let (pay_to, facilitator, settle): (String, Arc<dyn Facilitator>, _) = match paid {
         None => (
             DEMO_PAY_TO.to_string(),
@@ -2810,6 +2846,8 @@ async fn serve_and_check(
                     // under the client's HTTP deadline (M8-L58-F2).
                     SETTLE_DEADLINE,
                 )
+                // Each read is paid to its book's or its list's forwarder.
+                .with_forwarders(forwarders.ok_or("no forwarder pin")?)?
                 .persist(sd.join("self-settle"))?,
             );
             (ax(&p.revenue), f.clone() as Arc<dyn Facilitator>, Some(f))
@@ -2866,6 +2904,13 @@ async fn serve_and_check(
             ..ApiConfig::default()
         },
     )?;
+    // ADR-0069: the server names each read's forwarder and announces metric
+    // lists with the self-settle key before it names them.
+    if let (Some(pin), Some(f)) = (forwarders, &settle) {
+        state = state
+            .with_forwarders(pin)
+            .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
+    }
     // The chain indexer (ADR-0033): scan Finalized events from the deploy
     // block to the finalized block, check the contract's view and the held
     // rows, and only then put the shard in the API's catalog. A fresh cursor:
@@ -3004,13 +3049,19 @@ async fn serve_and_check(
     }
     let pr: PaymentRequired =
         decode_header(&header(&hs, PAYMENT_REQUIRED).ok_or("no PAYMENT-REQUIRED")?)?;
-    // The pin refuses any other payTo before anything is signed (REV-4).
-    let accepted = pay_pin.select(&pr)?.clone();
+    // The pin refuses any other payTo before anything is signed (REV-4); with
+    // forwarders it takes only the one it derives from the URL it built
+    // (ADR-0069 section 5.1), and checks on its own node that a metric read's
+    // list is announced and every member registered (section 5.3).
+    let accepted = pay_pin.select_for(&pr, &uri)?.clone();
+    if let Some(list) = pay_pin.paid_list(&accepted, &uri) {
+        pay_pin.check_list(&rpc(), &list).await?;
+    }
     let mut swapped = pr.clone();
     for r in &mut swapped.accepts {
         r.pay_to = ax(&[0x11; 20]);
     }
-    if pay_pin.select(&swapped).is_ok() {
+    if pay_pin.select_for(&swapped, &uri).is_ok() {
         return Err("the payTo pin accepted a changed payTo".into());
     }
     let auth = exact_evm::Authorization {
@@ -3191,6 +3242,10 @@ async fn serve_and_check(
         // The API sent the settle, not this driver, so on a live network a
         // lagging node may not show it yet: read again for up to a minute.
         let price: u128 = accepted.amount.parse()?;
+        // ADR-0069: the read was paid to its candidate list's forwarder and
+        // `settleToList` moved it in; a forwarder keeps one unit of its
+        // first payment, so the one-member list books the price less one.
+        let want = price - 1;
         let mut tries = 0;
         let (revenue, held) = loop {
             tries += 1;
@@ -3205,20 +3260,20 @@ async fn serve_and_check(
                 "balanceOf(address)(uint256)",
                 &[ax(&p.revenue)],
             )?)?;
-            if (revenue == price && held >= price) || net.chain.anvil || tries >= 15 {
+            if (revenue == want && held >= want) || net.chain.anvil || tries >= 15 {
                 break (revenue, held);
             }
             tokio::time::sleep(Duration::from_secs(4)).await;
         };
-        if revenue != price || held < price {
+        if revenue != want || held < want {
             return Err(format!(
-                "OnyxRevenue booked {revenue} for the shard and holds {held}; want {price}"
+                "OnyxRevenueV3 booked {revenue} for the shard and holds {held}; want {want}"
             )
             .into());
         }
         lines.push(format!(
-            "   settle tx {}: OnyxRevenue holds the USDC and booked {} micro-USDC to the shard in the same transaction",
-            settled.transaction, revenue
+            "   settle tx {}: the payment went to the metric's list forwarder ({}), and settleToList moved it into OnyxRevenueV3 and booked {} micro-USDC to the shard in the same transaction (the forwarder keeps one unit)",
+            settled.transaction, accepted.pay_to, revenue
         ));
     }
     let report = json!({
@@ -3825,7 +3880,9 @@ async fn level2_serve_and_check(
     }
     let pr: PaymentRequired =
         decode_header(&header(&hs, PAYMENT_REQUIRED).ok_or("no PAYMENT-REQUIRED")?)?;
-    let accepted = pay_pin.select(&pr)?.clone();
+    // ADR-0069: an observation read pays the contract itself (its fact is
+    // never named before payment), which the pin derives from the URL.
+    let accepted = pay_pin.select_for(&pr, &uri)?.clone();
     let auth = exact_evm::Authorization {
         from: exact_evm::address(payer_key).ok_or("demo key")?,
         to: parse_addr(&accepted.pay_to)?,
@@ -3966,25 +4023,35 @@ async fn level2_serve_and_check(
         ));
         draws = json!({ "draws": tally.draws, "withoutValue": tally.without_value });
     }
-    // Fork (ROADMAP B1): the API self-settled the sale into the fact's
-    // observation book in the settle transaction (no receipt is queued).
+    // Fork (ROADMAP B1, ADR-0069): the API self-settled the sale straight to
+    // OnyxRevenueV3 itself (an observation book pays only the treasury and its
+    // fact is not named before payment): the contract holds it unallocated
+    // until `sweepUnallocated` moves it to the treasury; no receipt.
     if let Some(p) = paid {
         let price: u128 = accepted.amount.parse()?;
+        if parse_addr(&accepted.pay_to)? != p.revenue {
+            return Err(format!(
+                "the observation read named payTo {}, not OnyxRevenueV3 itself",
+                accepted.pay_to
+            )
+            .into());
+        }
         let book = net.chain.call(
             &p.revenue,
             "books(uint64,bytes32)(bool,uint32,uint32,uint64,bytes32,uint128,uint128,uint128)",
             &[OBSERVATION_ROUND.to_string(), hx(&v.checked.registry_fact)],
         )?;
-        let l: Vec<&str> = book.lines().collect();
-        let revenue = first_u128(l.get(7).copied().unwrap_or(""))?;
-        if l.first().copied() != Some("true") || revenue != price {
+        let open = book.lines().next() == Some("true");
+        let unallocated =
+            first_u128(&net.chain.call(&p.revenue, "unallocated()(uint256)", &[])?)?;
+        if !open || unallocated < price {
             return Err(format!(
-                "the fact's observation book reads {book:?}; want open with {price} micro-USDC"
+                "the fact's observation book reads {book:?} and OnyxRevenueV3 holds {unallocated} unallocated; want open and at least {price}"
             )
             .into());
         }
         out.push(format!(
-            "   self-settled into OnyxRevenue: booked {revenue} micro-USDC to the fact's observation book in the settle transaction (R-REV-12)"
+            "   self-settled to OnyxRevenueV3 itself: {unallocated} micro-USDC unallocated, for the treasury (R-REV-12); the fact's observation book is open"
         ));
         return Ok((
             out,
@@ -3997,7 +4064,7 @@ async fn level2_serve_and_check(
                 "registry_level": on_chain_level,
                 "draws": draws,
                 "result_hash": v.checked.result.to_string(),
-                "observation_book_micro_usdc": revenue.to_string(),
+                "observation_unallocated_micro_usdc": unallocated.to_string(),
             }),
         ));
     }
@@ -4048,14 +4115,15 @@ async fn level2_serve_and_check(
 /// A standard x402 `exact` facilitator, as x402.org runs one: it submits the
 /// client's EIP-3009 authorization to the token itself
 /// (`transferWithAuthorization`, to = the `payTo`) and knows nothing of
-/// shards. The USDC reaches `OnyxRevenue` unallocated; the API records a
-/// receipt naming the shard served and the reporter attributes it with
-/// `credit` (ADR-0025 item 2, REV-11). Here it sends from the API operator's
-/// key, shared with the self-settle and the reporter (one nonce sequence).
+/// shards. With OnyxRevenueV3 (ADR-0069) the `payTo` is the read's list
+/// forwarder: the USDC waits there until anyone sweeps it into the books.
+/// Here it sends from the API operator's key, shared with the self-settle
+/// (one nonce sequence); it takes only the pinned contract or a forwarder of
+/// the list the requirement names.
 struct TokenFacilitator {
     sender: Arc<Sender<HttpJsonRpc<Post>>>,
     usdc: [u8; 20],
-    revenue: [u8; 20],
+    pin: ForwarderPin,
 }
 
 impl TokenFacilitator {
@@ -4064,9 +4132,22 @@ impl TokenFacilitator {
         req: &FacilitatorRequest,
     ) -> Result<(exact_evm::Authorization, Vec<u8>), &'static str> {
         let r = &req.payment_requirements;
+        let want = match r
+            .extra
+            .as_ref()
+            .and_then(onyx_api::forwarder::list_of_extra)
+        {
+            Some((rev, list)) if rev == self.pin.revenue => self
+                .pin
+                .list_pay_to(&list)
+                .and_then(|a| parse_addr(&a).ok()),
+            Some(_) => None,
+            None => Some(self.pin.revenue),
+        };
         if req.payment_payload.accepted != *r
             || r.network != BASE_SEPOLIA
-            || parse_addr(&r.pay_to).ok() != Some(self.revenue)
+            || want.is_none()
+            || parse_addr(&r.pay_to).ok() != want
             || parse_addr(&r.asset).ok() != Some(self.usdc)
         {
             return Err("invalid_payment_requirements");
@@ -4169,13 +4250,14 @@ fn book(net: &Net, revenue: &[u8; 20], shard: &Hash32) -> Res<Book> {
     })
 }
 
-/// REV-11 and REV-4 end to end (fork, testnet): the customer buys the row
-/// again through an API that uses a standard facilitator. The pinned client
-/// pays OnyxRevenue; the USDC arrives unallocated and the API's receipt is on
-/// disk before the answer returns. The API is then stopped (a crash) and its
-/// log reopened from disk; the reporter posts it with `credit`, the contract
-/// attributes the fee to the shard, and the first miner claims and withdraws
-/// exactly its share of both sales.
+/// REV-4 and ADR-0069 end to end (fork, testnet): the customer buys the row
+/// again through an API that uses a standard facilitator (it only submits the
+/// authorization to the token, to = the `payTo`). The pinned client pays the
+/// metric's list forwarder, which it derives from the URL it built and checks
+/// on its own node; the USDC waits there until anyone sweeps it. Miner 0
+/// sends `sweepList`, the contract credits the shard, and miner 0 claims and
+/// withdraws exactly its share of both sales. (`OnyxRevenueV3` has no
+/// `credit`: nothing waits on a receipt.)
 async fn receipt_path(
     net: &mut Net,
     o: &Opts,
@@ -4189,13 +4271,9 @@ async fn receipt_path(
     let rpc = || HttpJsonRpc::new(o.rpc.clone(), node_post(o.mode));
     let code = parse_h32(&net.chain.run(&["codehash".into(), ax(&st)])?)?;
     let roots = Arc::new(ChainRoots::connect(st, net.chain.chain_id, Some(code), rpc()).await?);
-    let dir = o.deploy_dir(&p.revenue).join("standard-facilitator");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("receipts.jsonl");
-    let bind = Binding {
-        chain_id: net.chain.chain_id,
-        contract: p.revenue,
-    };
+    let pin = settle
+        .forwarders()
+        .ok_or("the self-settle has no forwarder pin")?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let base_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let state = ApiState::new(
@@ -4207,7 +4285,7 @@ async fn receipt_path(
             facilitator: Arc::new(TokenFacilitator {
                 sender: settle.shared_sender(),
                 usdc: p.usdc,
-                revenue: p.revenue,
+                pin,
             }),
         }),
         Arc::new(now_unix),
@@ -4217,7 +4295,9 @@ async fn receipt_path(
             ..ApiConfig::default()
         },
     )?
-    .with_receipt_log(&path, &bind)?;
+    .with_forwarders(pin)
+    // Round 1 announced this metric's list already: nothing is sent again.
+    .with_list_announcer(settle.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -4244,11 +4324,15 @@ async fn receipt_path(
     let m: Value = serde_json::from_str(&std::fs::read_to_string(
         o.deploy_dir(&p.revenue).join("deployment.json"),
     )?)?;
-    let pin = PayToPin::from_manifest(&m)?.check_code(&rpc()).await?;
-    let accepted = pin.select(&pr)?.clone();
+    let client_pin = PayToPin::from_manifest(&m)?.check_code(&rpc()).await?;
+    let accepted = client_pin.select_for(&pr, &uri)?.clone();
+    let list = client_pin
+        .paid_list(&accepted, &uri)
+        .ok_or("the metric read names no list")?;
+    client_pin.check_list(&rpc(), &list).await?;
     let auth = exact_evm::Authorization {
         from: exact_evm::address(&p.payer_key).ok_or("payer key")?,
-        to: p.revenue,
+        to: parse_addr(&accepted.pay_to)?,
         value: accepted.amount.parse()?,
         valid_after: 0,
         // Inside the server's cap of now + maxTimeoutSeconds (60) + 300 s slack
@@ -4272,46 +4356,23 @@ async fn receipt_path(
     }
     let settled: SettleResponse =
         decode_header(&header(&hs, PAYMENT_RESPONSE).ok_or("no PAYMENT-RESPONSE")?)?;
-    // A crash right after the answer: the server and its log are gone.
     server.abort();
     let _ = server.await;
-    let log = Arc::new(ReceiptLog::open(&path, &bind)?);
-    if log.pending() != 1 {
-        return Err(format!("{} receipts on disk after the crash, want 1", log.pending()).into());
-    }
     let price: u128 = accepted.amount.parse()?;
     let before = book(net, &p.revenue, &shard)?;
-    // The reporter commits a batch only once its `credit` is final
-    // (REV-L3-F8): on anvil, blocks are mined until it is; on Base Sepolia,
-    // L2 finality takes about a quarter hour.
-    // Its credits in flight are kept beside the receipts (REV-L4-F1).
-    let reporter = Reporter::new(settle.shared_sender(), p.revenue, log.clone())
-        .with_state_file(o.deploy_dir(&p.revenue).join("credits-in-flight.jsonl"))?;
-    let t = Instant::now();
-    let posted = loop {
-        let p = reporter.run_once().await?;
-        if !p.waiting {
-            break p;
-        }
-        if net.chain.anvil {
-            let b = net.chain.block()?;
-            net.chain.reach(b + 66)?;
-        } else {
-            if t.elapsed() > Duration::from_secs(3_600) {
-                return Err("the credit did not reach the finalized block within an hour".into());
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    };
-    if posted.applied != 1 || log.pending() != 0 {
-        return Err(format!(
-            "the reporter applied {} of {} receipts ({} left)",
-            posted.applied,
-            posted.posted,
-            log.pending()
-        )
-        .into());
-    }
+    // Anyone may sweep a list's forwarder; here miner 0, who is owed a share.
+    let m0 = net.miners[0].address;
+    let members = list
+        .iter()
+        .map(|(r, sh)| format!("({r},{})", hx(&Hash32(*sh))))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sweep_tx = net.chain.send(
+        &m0,
+        &p.revenue,
+        "sweepList((uint64,bytes32)[])",
+        &[format!("[{members}]")],
+    )?;
     let after = book(net, &p.revenue, &shard)?;
     let per_sale = split(
         price,
@@ -4323,18 +4384,19 @@ async fn receipt_path(
         },
     )
     .per_miner;
-    if after.revenue != before.revenue + price || after.per_miner != 2 * per_sale {
+    // The forwarder kept one unit of round 1's payment, so this sweep moves
+    // the whole price in.
+    if after.revenue != before.revenue + price || after.per_miner != before.per_miner + per_sale {
         return Err(format!(
-            "after the credit the shard booked {} (want {}), {} per miner (want {})",
+            "after the sweep the shard booked {} (want {}), {} per miner (want {})",
             after.revenue,
             before.revenue + price,
             after.per_miner,
-            2 * per_sale
+            before.per_miner + per_sale
         )
         .into());
     }
     // The first miner claims its share of both sales and withdraws it.
-    let m0 = net.miners[0].address;
     let usdc_of = |net: &Net| -> Res<u128> {
         first_u128(
             &net.chain
@@ -4357,19 +4419,17 @@ async fn receipt_path(
         )
         .into());
     }
-    let tx = posted.tx.clone().unwrap_or_default();
     let lines = vec![
         format!(
-            "6b. receipt path (REV-11): an API with a standard facilitator served the row again; transfer {} moved {price} micro-USDC into OnyxRevenue unallocated; the receipt was on disk before the answer",
-            settled.transaction
+            "6b. standard facilitator (ADR-0069): an API with a plain x402 facilitator served the row again; transfer {} moved {price} micro-USDC to the metric's list forwarder {}, which the client derived from its own URL and checked on its own node",
+            settled.transaction, accepted.pay_to
         ),
         format!(
-            "   the API was stopped right after answering (a crash); reopened, its log held the receipt; the reporter posted it: credit tx {tx} applied 1 of 1"
+            "   miner 0 swept the list's forwarder into OnyxRevenueV3 (sweepList tx {sweep_tx}); the shard was credited {price} micro-USDC"
         ),
         format!(
-            "   the shard has now earned {} micro-USDC from 2 sales; miner 0 claimed and withdrew {got} micro-USDC ({} per sale x 2; split {}/{} miners/validators, label set {}) in tx {withdraw_tx}",
+            "   the shard has now earned {} micro-USDC from 2 sales; miner 0 claimed and withdrew {got} micro-USDC (split {}/{} miners/validators, label set {}) in tx {withdraw_tx}",
             after.revenue,
-            per_sale,
             after.miners,
             after.validators,
             if after.label_set { "pinned" } else { "none" }
@@ -4378,9 +4438,8 @@ async fn receipt_path(
     let report = json!({
         "facilitator": "standard x402 (token transferWithAuthorization)",
         "transfer_tx": settled.transaction,
-        "receipt_on_disk_after_crash": true,
-        "credit_tx": tx,
-        "applied": posted.applied,
+        "pay_to": accepted.pay_to,
+        "sweep_tx": sweep_tx,
         "shard_revenue_micro_usdc": after.revenue.to_string(),
         "per_miner_micro_usdc": after.per_miner.to_string(),
         "miner0_withdrew_micro_usdc": got.to_string(),
@@ -4432,14 +4491,15 @@ fn dispute_round(net: &mut Net) -> Res<(Vec<String>, Value)> {
         &[r.clone(), hx(&p.shard)],
     )?)?;
     // ADR-0068 item 4: the panel is drawn from its own drand round, which somebody must
-    // deliver to the store first (anyone may; here the coordinator).
+    // deliver to the store first (anyone may; here the last validator, BCN-HOLD-1).
     let panel_round: u64 = first_u128(&net.chain.call(
         &dsp,
         "panelBeacon(bytes32,uint32)(uint64)",
         &[hx(&case), "0".into()],
     )?)?
     .try_into()?;
-    net.deliver_beacon(panel_round)?;
+    let last = net.validators.len().saturating_sub(1);
+    net.deliver_beacon(panel_round, last)?;
     net.chain
         .send(&coord, &dsp, "draw(bytes32)", &[hx(&case)])?;
     let panel = net.chain.call(
@@ -4854,14 +4914,36 @@ fn registry_address(path: &Path) -> Res<[u8; 20]> {
     parse_addr(tx["contractAddress"].as_str().ok_or("no address")?)
 }
 
+/// `OnyxRevenueV3.forwarderImpl()` (ADR-0069): the clone every forwarder
+/// address is derived from.
+async fn forwarder_impl<T: JsonRpc + ?Sized>(rpc: &T, revenue: &[u8; 20]) -> Res<[u8; 20]> {
+    let data = format!("0x{}", hex::encode(&keccak256(b"forwarderImpl()").0[..4]));
+    let w = rpc
+        .call(
+            "eth_call",
+            json!([{"to": ax(revenue), "data": data}, "latest"]),
+        )
+        .await?;
+    let word = w.as_str().ok_or("forwarderImpl: not a hex string")?;
+    let digits = word.trim_start_matches("0x");
+    if digits.len() != 64 {
+        return Err(format!("forwarderImpl: not one word: {word}").into());
+    }
+    let a = parse_addr(&format!("0x{}", &digits[24..]))?;
+    if a == [0u8; 20] {
+        return Err("forwarderImpl: the zero address".into());
+    }
+    Ok(a)
+}
+
 fn revenue_address(path: &Path) -> Res<[u8; 20]> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let tx = v["transactions"]
         .as_array()
         .ok_or("no transactions")?
         .iter()
-        .find(|t| t["contractName"] == "OnyxRevenue" && t["transactionType"] == "CREATE")
-        .ok_or("OnyxRevenue not deployed")?;
+        .find(|t| t["contractName"] == "OnyxRevenueV3" && t["transactionType"] == "CREATE")
+        .ok_or("OnyxRevenueV3 not deployed")?;
     parse_addr(tx["contractAddress"].as_str().ok_or("no address")?)
 }
 
@@ -5245,6 +5327,8 @@ async fn run(o: &Opts, mut chain: Chain, t0: Instant) -> Res<()> {
                     "revenue": ax(&paid.revenue),
                     "usdc": USDC_BASE_SEPOLIA,
                     "revenueCodeHash": hx(&code),
+                    // ADR-0069: OnyxRevenueV3, each read paid to its forwarder.
+                    "revenueForwarders": true,
                     // REV-12 (Phase H step 2): the reporter this run sets
                     // with `setReporter`, so a client reads `reporter()`
                     // and refuses another.

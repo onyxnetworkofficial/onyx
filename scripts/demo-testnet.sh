@@ -102,12 +102,16 @@ USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e
 export ONYX_CAST=$FOUNDRY_BIN/cast
 
 work=$(mktemp -d)
+# A fork's per-block states run to tens of GB (2026-11-29: 23 GB): never in $work, which is
+# often a RAM-backed /tmp shared with other programs. ONYX_ANVIL_STATES (default ~/.cache).
+states=""
 anvil_pid=""
 driver_pid=""
 cleanup() {
   [ -n "$driver_pid" ] && kill "$driver_pid" 2>/dev/null || true
-  [ -n "$anvil_pid" ] && kill "$anvil_pid" 2>/dev/null || true
+  [ -n "$anvil_pid" ] && { kill "$anvil_pid" 2>/dev/null; wait "$anvil_pid" 2>/dev/null; } || true
   rm -rf "$work"
+  [ -n "$states" ] && rm -rf "$states"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -158,8 +162,17 @@ if [ "$mode" = fork ]; then
     cp "$ANVIL_CONFIG" "$work/anvil.json"
   else
     # anvil forks Base Sepolia in memory: nothing is broadcast to the network.
+    # The rounds' windows are in 0.2 s blocks, so a run mines tens of thousands of
+    # empty blocks; anvil must keep the state of the deploy block for the indexer's
+    # deploy-block check (IDX-R1-4), so it persists that many states, on disk.
+    states_root=${ONYX_ANVIL_STATES:-$HOME/.cache/onyx-anvil-states}
+    mkdir -p "$states_root"
+    states=$(mktemp -d "$states_root/run-XXXXXX")
+    free_gb=$(df -BG --output=avail "$states" | tail -1 | tr -dc '0-9')
+    [ "${free_gb:-0}" -ge 80 ] || { echo "only ${free_gb} GB free under $states_root; a fork run needs about 30 GB for anvil's states (keep 50 GB spare)" >&2; exit 1; }
     (cd "$work" && exec "$FOUNDRY_BIN/anvil" --fork-url "$FORK_SOURCE" --port "$RPC_PORT" \
-      --accounts 1 --silent --config-out "$work/anvil.json") &
+      --accounts 1 --silent --config-out "$work/anvil.json" \
+      --max-persisted-states 150000 --cache-path "$states") &
     anvil_pid=$!
   fi
   for _ in $(seq 100); do
@@ -202,7 +215,7 @@ echo "Deploying the contracts ($mode)..."
   || { cat "$work/build.log" >&2; exit 1; }
 cp -a "$REPO/contracts" "$work/contracts"
 rm -rf "$work/contracts/broadcast" "$work/contracts/cache/Deploy.s.sol" \
-  "$work/contracts/cache/DeployRevenue.s.sol" "$work/contracts/cache/DeployRegistry.s.sol"
+  "$work/contracts/cache/DeployRevenueV3.s.sol" "$work/contracts/cache/DeployRegistry.s.sol"
 sed -i "s#$REPO/contracts#$work/contracts#g" "$work/contracts/cache/solidity-files-cache.json"
 # forge script takes its node from an endpoint alias that reads the URL from
 # the environment, so the URL never appears on a command line (M8-L58-F7).
@@ -229,14 +242,19 @@ bc=$work/contracts/broadcast/Deploy.s.sol/84532/run-latest.json
 settlement=$(python3 -I -c 'import json,sys
 v=json.load(open(sys.argv[1]))
 print(next(t["contractAddress"] for t in v["transactions"] if t["contractName"]=="OnyxSettlement" and t["transactionType"]=="CREATE"))' "$bc")
-ONYX_SETTLEMENT=$settlement ONYX_USDC=$USDC deploy script/DeployRevenue.s.sol:DeployRevenue deploy-revenue
-rb=$work/contracts/broadcast/DeployRevenue.s.sol/84532/run-latest.json
 # The registry's owner is a key of its own, never the coordinator (REG-R1-F3):
 # the driver makes it in the keys folder and prints only its address.
 registry_owner=$("$driver" --key-address registry-owner --keys "$keys")
 ONYX_SETTLEMENT=$settlement ONYX_REGISTRY_OWNER=$registry_owner \
   deploy script/DeployRegistry.s.sol:DeployRegistry deploy-registry
 gb=$work/contracts/broadcast/DeployRegistry.s.sol/84532/run-latest.json
+# ADR-0069: OnyxRevenueV3 reads each label set's payee from the registry, so the registry first.
+registry=$(python3 -I -c 'import json,sys
+v=json.load(open(sys.argv[1]))
+print(next(t["contractAddress"] for t in v["transactions"] if t["contractName"]=="OnyxRegistry" and t["transactionType"]=="CREATE"))' "$gb")
+ONYX_SETTLEMENT=$settlement ONYX_USDC=$USDC ONYX_REGISTRY=$registry \
+  deploy script/DeployRevenueV3.s.sol:DeployRevenueV3 deploy-revenue
+rb=$work/contracts/broadcast/DeployRevenueV3.s.sol/84532/run-latest.json
 
 log=()
 if [ "$mode" = testnet ]; then

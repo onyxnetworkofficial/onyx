@@ -131,6 +131,11 @@ scripts/track-onchain-anvil.sh
 stage "track-onchain-anvil"
 scripts/prepaid-anvil.sh
 stage "prepaid-anvil"
+# ADR-0069 (THREATS REV-1, REV1-LIST-1): OnyxRevenueV3 on a local anvil driven by the Rust payment
+# code: an observation read paid to the contract through the token, a list announced once and paid
+# through settleToList (1/2 to each book), and the client's on-chain list check.
+scripts/forwarder-anvil.sh
+stage "forwarder-anvil"
 # CL6 (ADR-0056, THREATS CL6): the credits ledger on a local anvil: an observer with no ETH deposits
 # and posts its commit and receipt through the relayer, paid from credits; a miner's earned share
 # moved in; forged, repeated and over-cap relays refused; the fees paid to the relayer.
