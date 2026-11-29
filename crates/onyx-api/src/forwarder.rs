@@ -203,6 +203,16 @@ pub fn list_of_extra(extra: &serde_json::Value) -> Option<([u8; 20], Vec<Pair>)>
     list_ok(&list).then_some((revenue, list))
 }
 
+/// Takes the books and lists whose forwarder a facilitator paid elsewhere
+/// (ADR-0069, `ONYX_PAYMENTS=facilitator`): the payment waits there until a
+/// `sweep` moves it in, which the node's reporter key sends.
+pub trait SweepOwed: Send + Sync {
+    /// Shard `shard` of round `round` is owed a `sweep`.
+    fn owe_book(&self, round: u64, shard: [u8; 32]);
+    /// The announced list `list` is owed a `sweepList`.
+    fn owe_list(&self, list: Vec<Pair>);
+}
+
 /// Announces a list on chain before a server names its forwarder
 /// (`OnyxRevenueV3.announceList`, ADR-0069 section 3): `Ok` once the list is
 /// announced (already, or by a transaction this call sent and saw mined).

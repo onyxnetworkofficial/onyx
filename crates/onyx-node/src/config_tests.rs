@@ -1232,15 +1232,22 @@ fn rev1_revenue_forwarders_need_self_settle() {
     assert!(!load(&m).expect("config").revenue_forwarders);
     m.insert("ONYX_REVENUE_FORWARDERS", "on");
     let e = load(&m).expect_err("payments off");
-    assert!(e.contains("ONYX_PAYMENTS=self-settle"), "{e}");
+    assert!(
+        e.contains("ONYX_PAYMENTS=self-settle or facilitator"),
+        "{e}"
+    );
     m.insert("ONYX_PAYMENTS", "facilitator");
     m.insert("ONYX_REPORTER", "off");
-    assert!(load(&m).is_err(), "facilitator mode");
-    m.insert("ONYX_PAYMENTS", "self-settle");
+    let e = load(&m).expect_err("facilitator without the reporter");
+    assert!(e.contains("needs the reporter"), "{e}");
+    // A facilitator with the reporter on: its key sweeps each payment in.
+    m.insert("ONYX_REPORTER", "on");
     m.insert(
         "ONYX_OPERATOR_KEY_FILE",
         "/run/credentials/onyx/operator-key",
     );
+    assert!(load(&m).expect("config").revenue_forwarders);
+    m.insert("ONYX_PAYMENTS", "self-settle");
     assert!(load(&m).expect("config").revenue_forwarders);
     m.insert("ONYX_REVENUE_FORWARDERS", "off");
     assert!(!load(&m).expect("config").revenue_forwarders);

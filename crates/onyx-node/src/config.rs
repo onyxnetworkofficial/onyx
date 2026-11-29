@@ -374,10 +374,16 @@ impl NodeConfig {
                 ))
             }
         };
-        // ADR-0069: a facilitator that settles elsewhere leaves payments at
-        // the forwarders with no node to sweep them; not supported yet.
-        if revenue_forwarders && payments != PaymentMode::SelfSettle {
-            return Err("ONYX_REVENUE_FORWARDERS=on needs ONYX_PAYMENTS=self-settle".into());
+        // ADR-0069: payments must be on; with a facilitator that settles
+        // elsewhere the reporter's key sweeps each forwarder payment in, so
+        // the reporter must run.
+        if revenue_forwarders && payments == PaymentMode::Off {
+            return Err(
+                "ONYX_REVENUE_FORWARDERS=on needs ONYX_PAYMENTS=self-settle or facilitator".into(),
+            );
+        }
+        if revenue_forwarders && payments == PaymentMode::Facilitator && !reporter {
+            return Err("ONYX_REVENUE_FORWARDERS=on with ONYX_PAYMENTS=facilitator needs the reporter (ONYX_REPORTER=on): it sweeps each payment in".into());
         }
         let prepaid = match get("ONYX_PREPAID").as_deref().map(str::trim) {
             None | Some("") => None,

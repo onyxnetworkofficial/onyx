@@ -270,6 +270,12 @@ the forwarder's kept unit), and the client's on-chain list check. The rehearsal 
 the metric read was paid to its list forwarder (2,499 booked), the level-2 read to the contract
 itself, a plain facilitator's payment to the list forwarder was swept in by miner 0, who claimed and
 withdrew its share, and the reserve row was sold the same way; deploy 24.3 M gas in 8 transactions.
+Facilitator mode (2026-11-29): with `ONYX_PAYMENTS=facilitator` (a facilitator that settles
+elsewhere pays the forwarder) the server queues the paid book or list for its sweep instead of a
+receipt, and the reporter's key sends `sweepMany`/`sweepList` and announces metric lists
+(`self_settle::ForwarderKeeper`; `rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep`,
+`rev1_the_keeper_sweeps_what_a_facilitator_paid_once`). The queue is in memory: an owed sweep lost
+in a restart leaves the payment at its forwarder for any later sweep.
 Not built yet: a facilitator-mode sweep,
 the deploy of `OnyxRevenueV3` with the new registry, and the facilitator check below.
 

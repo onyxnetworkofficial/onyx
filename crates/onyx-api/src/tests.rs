@@ -5007,3 +5007,71 @@ async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
     let (s, _, b) = get(&g, uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
+
+/// ADR-0069 with a facilitator that settles elsewhere (THREATS REV-1): with forwarders, a paid
+/// proof read queues its book for a sweep and records no usage receipt (OnyxRevenueV3 has no
+/// `credit`); a paid metric read queues its list.
+#[tokio::test(start_paused = true)]
+async fn rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep() {
+    #[derive(Default)]
+    struct Q {
+        books: std::sync::Mutex<Vec<(u64, [u8; 32])>>,
+        lists: std::sync::Mutex<Vec<Vec<crate::forwarder::Pair>>>,
+    }
+    impl crate::forwarder::SweepOwed for Q {
+        fn owe_book(&self, round: u64, shard: [u8; 32]) {
+            self.books.lock().expect("lock").push((round, shard));
+        }
+        fn owe_list(&self, list: Vec<crate::forwarder::Pair>) {
+            self.lists.lock().expect("lock").push(list);
+        }
+    }
+    struct Ann;
+    impl crate::forwarder::ListAnnouncer for Ann {
+        fn ensure_announced<'a>(
+            &'a self,
+            _list: &'a [crate::forwarder::Pair],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let pin = crate::forwarder::ForwarderPin {
+        revenue: [0x1d; 20],
+        implementation: [0x45; 20],
+    };
+    let q = Arc::new(Q::default());
+    let mut f = fixture(true, mock());
+    f.state = Arc::new(
+        Arc::try_unwrap(f.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin)
+            .with_list_announcer(Arc::new(Ann))
+            .with_sweep_queue(q.clone()),
+    );
+    let uri = format!("/v1/proofs/1/{}/1", f.shard);
+    let (s, h, _) = get(&f, &uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let (s, _, b) = get(
+        &f,
+        &uri,
+        &[(x402::PAYMENT_SIGNATURE, pay(&h, "payer a", 1))],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(q.books.lock().expect("lock").clone(), vec![(1, f.shard.0)]);
+    assert_eq!(
+        f.state.receipts.pending(),
+        0,
+        "no receipt for a forwarder payment"
+    );
+    let m = "/v1/metrics/test.flow?subject=entity:a";
+    let (s, h, _) = get(&f, m, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let (s, _, b) = get(&f, m, &[(x402::PAYMENT_SIGNATURE, pay(&h, "payer a", 2))]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let lists = q.lists.lock().expect("lock").clone();
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].contains(&(1, f.shard.0)));
+    assert_eq!(f.state.receipts.pending(), 0);
+}

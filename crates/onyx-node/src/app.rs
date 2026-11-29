@@ -944,12 +944,26 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
                 )
                 .map_err(|e| format!("state dir (receipts): {e}"))?;
             match sender {
-                Some(s) => Some(Arc::new(
-                    Reporter::new(s, revenue, state.receipts.clone())
+                Some(s) => {
+                    let mut r = Reporter::new(s.clone(), revenue, state.receipts.clone())
                         .with_state_file(c.state_dir.join("credits-in-flight.jsonl"))
                         .map_err(|e| format!("state dir (credits in flight): {e}"))?
-                        .with_registrar(observation_registrar()),
-                )),
+                        .with_registrar(observation_registrar());
+                    // ADR-0069: a facilitator pays forwarders; the reporter's
+                    // key announces metric lists and sweeps each payment in.
+                    if let Some(pin) = forwarders {
+                        let keeper = Arc::new(onyx_api::self_settle::ForwarderKeeper::new(
+                            s,
+                            pin,
+                            shutdown::SELF_SETTLE_DEADLINE,
+                        ));
+                        state = state
+                            .with_list_announcer(keeper.clone())
+                            .with_sweep_queue(keeper.clone());
+                        r = r.with_keeper(keeper);
+                    }
+                    Some(Arc::new(r))
+                }
                 None => {
                     eprintln!("onyx-node: ONYX_REPORTER=off: receipts are kept on disk but not posted to OnyxRevenue");
                     None

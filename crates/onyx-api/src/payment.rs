@@ -105,6 +105,24 @@ pub(super) fn replay(c: cache::CachedResponse) -> Box<Response> {
     ))
 }
 
+/// Queue the sweep a forwarder payment needs (ADR-0069): the list a metric
+/// read named, or the served book a proof, export or settlement read named;
+/// nothing for a read paid to the contract itself (an observation, swept to
+/// the treasury by `sweepUnallocated`).
+fn owe_sweep(st: &ApiState, r: &x402::PaymentRequirements, bill: (u64, Hash32)) {
+    let Some(q) = st.sweeps.as_ref() else {
+        return;
+    };
+    let Some(extra) = r.extra.as_ref() else {
+        return;
+    };
+    if let Some((_, list)) = crate::forwarder::list_of_extra(extra) {
+        q.owe_list(list);
+    } else if extra.get("onyx").is_some() {
+        q.owe_book(bill.0, bill.1 .0);
+    }
+}
+
 /// What a 402 offers besides its price: the resource's description and,
 /// for level 2, the known limits of what is sold (ROADMAP B4,
 /// [`observations::limits_json`]), in the body and in `extensions`.
@@ -908,7 +926,16 @@ pub(super) async fn finish(
                         // (OPS-L3-F1): if the receipt log cannot keep it,
                         // the intent stays for the resolver, which records
                         // it once the log is healthy (after a restart).
+                        // ADR-0069: a facilitator that settles elsewhere sent
+                        // the payment to a forwarder; it is queued for its
+                        // sweep, and no receipt (OnyxRevenueV3 has no credit).
+                        let to_sweep =
+                            !pay.facilitator.credits_on_settle() && st.forwarders.is_some();
+                        if to_sweep {
+                            owe_sweep(&st, &req.payment_requirements, bill);
+                        }
                         let durable = pay.facilitator.credits_on_settle()
+                            || to_sweep
                             || receipts::record_off_thread(&st.receipts, receipt).await;
                         // Not durable: the request is served all the same,
                         // so its intent drops the request key (M7L3-R3-4):

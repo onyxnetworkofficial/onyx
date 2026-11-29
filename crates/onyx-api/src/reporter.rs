@@ -289,6 +289,9 @@ pub struct Reporter<T: JsonRpc> {
     revenue: [u8; 20],
     log: Arc<ReceiptLog>,
     settle: Option<Arc<SelfSettle<T>>>,
+    /// ADR-0069 with a facilitator: the sweeps of forwarder payments,
+    /// sent from this reporter's key on each post.
+    keeper: Option<Arc<crate::self_settle::ForwarderKeeper<T>>>,
     registrar: Option<Registrar>,
     batch: usize,
     deadline: Duration,
@@ -348,6 +351,7 @@ impl<T: JsonRpc> Reporter<T> {
             revenue,
             log,
             settle: None,
+            keeper: None,
             registrar: None,
             batch: MAX_CREDIT_BATCH,
             deadline: Duration::from_secs(60),
@@ -408,6 +412,13 @@ impl<T: JsonRpc> Reporter<T> {
             *g = Some(journal);
         }
         Ok(self)
+    }
+
+    /// Send the sweeps `keeper` holds on each post (ADR-0069 with
+    /// `ONYX_PAYMENTS=facilitator`): its key must be this reporter's.
+    pub fn with_keeper(mut self, keeper: Arc<crate::self_settle::ForwarderKeeper<T>>) -> Self {
+        self.keeper = Some(keeper);
+        self
     }
 
     /// Receipts per `credit` call, 1 to [`MAX_CREDIT_BATCH`].
@@ -576,6 +587,9 @@ impl<T: JsonRpc> Reporter<T> {
         if let Some(s) = &self.settle {
             out.resolved = s.resolve_pending().await;
             out.swept = s.sweep_owed().await;
+        }
+        if let Some(k) = &self.keeper {
+            out.swept += k.sweep().await;
         }
         let mut flights = self.in_flight.lock().await;
         let mut unregistered = Vec::new();

@@ -455,6 +455,10 @@ pub struct ApiState {
     /// (ADR-0069 section 3); with `forwarders` and none, metric reads answer
     /// 503. Set with [`ApiState::with_list_announcer`].
     pub announcer: Option<Arc<dyn forwarder::ListAnnouncer>>,
+    /// Where a payment a facilitator sent to a forwarder is queued for its
+    /// sweep (ADR-0069 with `ONYX_PAYMENTS=facilitator`): no receipt is
+    /// recorded for it. Set with [`ApiState::with_sweep_queue`].
+    pub sweeps: Option<Arc<dyn forwarder::SweepOwed>>,
     /// Unix-seconds clock.
     pub clock: Clock,
     /// Public base URL, used in the x402 `resource.url` (no trailing slash).
@@ -571,6 +575,7 @@ impl ApiState {
             settle_check: None,
             forwarders: None,
             announcer: None,
+            sweeps: None,
             prepaid: None,
             observe: None,
             storage: None,
@@ -668,6 +673,13 @@ impl ApiState {
     /// (ADR-0069 section 3).
     pub fn with_list_announcer(mut self, a: Arc<dyn forwarder::ListAnnouncer>) -> Self {
         self.announcer = Some(a);
+        self
+    }
+
+    /// Queue each forwarder payment a facilitator settled for its sweep
+    /// (ADR-0069 with `ONYX_PAYMENTS=facilitator`).
+    pub fn with_sweep_queue(mut self, q: Arc<dyn forwarder::SweepOwed>) -> Self {
+        self.sweeps = Some(q);
         self
     }
 

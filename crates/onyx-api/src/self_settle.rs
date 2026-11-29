@@ -1019,6 +1019,156 @@ impl<T: JsonRpc> SelfSettle<T> {
     }
 }
 
+/// ADR-0069 with a facilitator that settles elsewhere (`ONYX_PAYMENTS=facilitator`): each
+/// payment lands at its book's or list's forwarder, the server queues that book or list here
+/// ([`forwarder::SweepOwed`]), and the node's reporter key sweeps it in ([`Self::sweep`]); it also
+/// announces metric lists before the server names them ([`forwarder::ListAnnouncer`]). The queue
+/// is in memory: after a restart an owed sweep is gone from it, but the payment stays at the
+/// forwarder, where any later sweep (anyone's) credits it.
+pub struct ForwarderKeeper<T: JsonRpc> {
+    sender: Arc<Sender<T>>,
+    pin: ForwarderPin,
+    deadline: Duration,
+    books: Mutex<Vec<(u64, Hash32)>>,
+    lists: Mutex<Vec<Vec<Pair>>>,
+    announced: Mutex<std::collections::HashSet<[u8; 20]>>,
+}
+
+impl<T: JsonRpc> ForwarderKeeper<T> {
+    /// A keeper sending from `sender` (the reporter key) to `pin.revenue`, each transaction
+    /// waited for up to `deadline`.
+    pub fn new(sender: Arc<Sender<T>>, pin: ForwarderPin, deadline: Duration) -> Self {
+        ForwarderKeeper {
+            sender,
+            pin,
+            deadline,
+            books: Mutex::new(Vec::new()),
+            lists: Mutex::new(Vec::new()),
+            announced: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Books and lists owed a sweep now.
+    pub fn owed(&self) -> (usize, usize) {
+        (
+            self.books.lock().map_or(0, |b| b.len()),
+            self.lists.lock().map_or(0, |l| l.len()),
+        )
+    }
+
+    /// Send the owed sweeps: `sweepList` for each list, `sweepMany` for the books
+    /// ([`MAX_SWEEP`] a call). A call that sent nothing puts its books back; one that was sent
+    /// leaves them. Returns the books and lists in calls that mined.
+    pub async fn sweep(&self) -> usize {
+        let books = self
+            .books
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
+        let lists = self
+            .lists
+            .lock()
+            .map(|mut l| std::mem::take(&mut *l))
+            .unwrap_or_default();
+        let mut swept = 0;
+        for list in lists {
+            match self
+                .sender
+                .send(
+                    &self.pin.revenue,
+                    &sweep_list_calldata(&list),
+                    0,
+                    self.deadline,
+                )
+                .await
+            {
+                Ok(_) => swept += 1,
+                Err(SendError::Pending(_)) | Err(SendError::Reverted(_)) => {}
+                Err(_) => forwarder::SweepOwed::owe_list(self, list),
+            }
+        }
+        for chunk in books.chunks(MAX_SWEEP) {
+            match self
+                .sender
+                .send(
+                    &self.pin.revenue,
+                    &sweep_many_calldata(chunk),
+                    0,
+                    self.deadline,
+                )
+                .await
+            {
+                Ok(_) => swept += chunk.len(),
+                Err(SendError::Pending(_)) | Err(SendError::Reverted(_)) => {}
+                Err(_) => {
+                    for (round, shard) in chunk {
+                        forwarder::SweepOwed::owe_book(self, *round, shard.0);
+                    }
+                }
+            }
+        }
+        swept
+    }
+}
+
+impl<T: JsonRpc> forwarder::SweepOwed for ForwarderKeeper<T> {
+    fn owe_book(&self, round: u64, shard: [u8; 32]) {
+        if let Ok(mut b) = self.books.lock() {
+            if !b.contains(&(round, Hash32(shard))) {
+                b.push((round, Hash32(shard)));
+            }
+        }
+    }
+
+    fn owe_list(&self, list: Vec<Pair>) {
+        if let Ok(mut l) = self.lists.lock() {
+            if !l.contains(&list) {
+                l.push(list);
+            }
+        }
+    }
+}
+
+impl<T: JsonRpc> forwarder::ListAnnouncer for ForwarderKeeper<T> {
+    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(announce_once(
+            &self.sender,
+            &self.pin,
+            &self.announced,
+            list,
+            self.deadline,
+        ))
+    }
+}
+
+/// Make sure `list` is announced in `pin.revenue`: remembered, or read on chain, or sent once.
+async fn announce_once<T: JsonRpc>(
+    sender: &Sender<T>,
+    pin: &ForwarderPin,
+    announced: &Mutex<std::collections::HashSet<[u8; 20]>>,
+    list: &[Pair],
+    deadline: Duration,
+) -> Result<(), String> {
+    let fw = forwarder::list_forwarder_of(&pin.revenue, &pin.implementation, list)
+        .ok_or("not a list the contract takes")?;
+    if announced.lock().is_ok_and(|a| a.contains(&fw)) {
+        return Ok(());
+    }
+    let mut q = selector("announced(address)").to_vec();
+    q.extend_from_slice(&word_addr(&fw));
+    let on_chain = sender.call(&pin.revenue, &q).await?;
+    if on_chain.last().copied() != Some(1) {
+        sender
+            .send(&pin.revenue, &announce_list_calldata(list), 0, deadline)
+            .await
+            .map_err(|e| format!("announceList: {e}"))?;
+    }
+    if let Ok(mut a) = announced.lock() {
+        a.insert(fw);
+    }
+    Ok(())
+}
+
 /// ADR-0069 section 3: the self-settling server announces a metric read's
 /// list itself (`announceList` is open and idempotent), once per list; a list
 /// already announced on chain sends nothing.
@@ -1026,29 +1176,7 @@ impl<T: JsonRpc> forwarder::ListAnnouncer for SelfSettle<T> {
     fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let pin = self.forwarders.as_ref().ok_or("no forwarder pin")?;
-            let fw = forwarder::list_forwarder_of(&pin.revenue, &pin.implementation, list)
-                .ok_or("not a list the contract takes")?;
-            if self.announced.lock().is_ok_and(|a| a.contains(&fw)) {
-                return Ok(());
-            }
-            let mut q = selector("announced(address)").to_vec();
-            q.extend_from_slice(&word_addr(&fw));
-            let on_chain = self.sender.call(&self.revenue, &q).await?;
-            if on_chain.last().copied() != Some(1) {
-                self.sender
-                    .send(
-                        &self.revenue,
-                        &announce_list_calldata(list),
-                        0,
-                        self.deadline,
-                    )
-                    .await
-                    .map_err(|e| format!("announceList: {e}"))?;
-            }
-            if let Ok(mut a) = self.announced.lock() {
-                a.insert(fw);
-            }
-            Ok(())
+            announce_once(&self.sender, pin, &self.announced, list, self.deadline).await
         })
     }
 }
@@ -2461,6 +2589,54 @@ mod tests {
                 "no pin"
             );
             assert!(g.ensure_announced(&[]).await.is_err(), "not a list");
+        });
+    }
+
+    /// ADR-0069 with a facilitator: the keeper sends one `sweepList` per owed list and one
+    /// `sweepMany` for the owed books, each once (a book owed twice is swept once), and
+    /// announces a list once; a busy key sends nothing and keeps them owed.
+    #[test]
+    fn rev1_the_keeper_sweeps_what_a_facilitator_paid_once() {
+        use crate::forwarder::{ListAnnouncer, SweepOwed};
+        let pin = ForwarderPin {
+            revenue: REVENUE,
+            implementation: IMPL,
+        };
+        let keeper = |n: Node| {
+            let sender = Sender::new(n, 84_532, OPERATOR)
+                .expect("key")
+                .with_poll(Duration::from_millis(5));
+            ForwarderKeeper::new(Arc::new(sender), pin, Duration::from_millis(40))
+        };
+        rt().block_on(async {
+            let k = keeper(mining());
+            k.owe_book(BOOK.0, BOOK.1 .0);
+            k.owe_book(BOOK.0, BOOK.1 .0);
+            k.owe_list(LIST.to_vec());
+            assert_eq!(k.owed(), (1, 1));
+            assert_eq!(k.sweep().await, 2);
+            assert_eq!(k.owed(), (0, 0));
+            let sent = k.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().any(|t| t.contains("711dd9c6")), "sweepList");
+            assert!(sent.iter().any(|t| t.contains("9143b752")), "sweepMany");
+            k.ensure_announced(&LIST).await.expect("announced");
+            k.ensure_announced(&LIST).await.expect("remembered");
+            assert_eq!(
+                k.sender.rpc().sent.lock().expect("lock").len(),
+                3,
+                "one announceList"
+            );
+
+            let busy = keeper(Node {
+                estimate_err: REVERTS,
+                ..mining()
+            });
+            busy.owe_book(BOOK.0, BOOK.1 .0);
+            busy.owe_list(LIST.to_vec());
+            assert_eq!(busy.sweep().await, 0);
+            assert_eq!(busy.owed(), (1, 1), "kept for the next post");
+            assert!(busy.sender.rpc().sent.lock().expect("lock").is_empty());
         });
     }
 
