@@ -29,6 +29,7 @@ pub mod credits;
 pub mod early;
 pub mod early_chain;
 pub mod evm_tx;
+pub mod forwarder;
 pub mod gate;
 pub mod indexer;
 mod inflight;

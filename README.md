@@ -241,6 +241,7 @@ Contracts (`contracts/src`, Base Sepolia and local Anvil only):
 | [`OnyxReobserve`](contracts/src/OnyxReobserve.sol) | Re-observation of an accepted auto-pull submission (ROADMAP S4, ADR-0042 item 5): a minimal faithful on-chain port of the level-2 round rules of ADR-0027 for exact values |
 | [`OnyxRevenue`](contracts/src/OnyxRevenue.sol) | Usage revenue of finalized shards, split by role (ADR-0025, docs/spec/revenue.md) |
 | [`OnyxRevenueV2`](contracts/src/OnyxRevenueV2.sol) | The revenue contract of the credits ledger (ADR-0056, contributor loop CL6): earned shares move into credits, and the treasury keeps a floor |
+| [`OnyxRevenueV3`](contracts/src/OnyxRevenueV3.sol) | Shard revenue where the payment itself names the shard it pays for (ROADMAP H4, THREATS REV-1, ADR-0069 draft 4) |
 | [`OnyxRound`](contracts/src/OnyxRound.sol) | Round-level hashes and texts |
 | [`OnyxSettlement`](contracts/src/OnyxSettlement.sol) | The canonical ledger of an Onyx network (ADR-0022) |
 | [`OnyxSettlementExt`](contracts/src/OnyxSettlementExt.sol) | The part of the settlement ledger reached by `delegatecall` from `OnyxSettlement`'s fallback (ADR-0024 item 1): readers for the dispute game and the hooks only `OnyxDisputes` may call |

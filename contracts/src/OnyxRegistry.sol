@@ -114,6 +114,9 @@ contract OnyxRegistry {
     mapping(bytes32 => Metric) public metrics;
     /// Label set hash (`LabelSetRef::hash`) -> its registered proof level; 0 = unregistered.
     mapping(bytes32 => uint8) public labelSetLevel;
+    /// Who is paid a label set's share by `OnyxRevenueV3` (ADR-0069 draft 4 section 4): fixed once
+    /// by the owner and never changed; none, the treasury takes the share.
+    mapping(bytes32 => address) public labelPayeeOf;
     /// Recipe id -> the best level any shard running it may carry (AUD-2R-F3), for inputs the
     /// rerun does not check (a pinned third-party mapping table); 0 = no floor. Append-only.
     /// Keyed by recipe, not metric, so a second metric registered with the same recipe cannot
@@ -244,6 +247,7 @@ contract OnyxRegistry {
 
     event MetricRegistered(bytes32 indexed metric, Kind kind, bytes32 template);
     event LabelSetRegistered(bytes32 indexed labelSetHash, uint8 level);
+    event LabelPayeeFixed(bytes32 indexed labelSetHash, address payee);
     event RecipeMinLevelRegistered(bytes32 indexed recipe, uint8 level);
     event ShardAttested(
         uint64 indexed round,
@@ -304,6 +308,7 @@ contract OnyxRegistry {
     error WrongTemplate();
     error BadLevel();
     error LabelSetUnregistered();
+    error PayeeAlreadySet();
     error BelowLabelLevel();
     error BelowMetricLevel();
     error OverBudget();
@@ -445,6 +450,17 @@ contract OnyxRegistry {
         if (labelSetLevel[labelSetHash] != 0) revert AlreadyRegistered();
         labelSetLevel[labelSetHash] = level;
         emit LabelSetRegistered(labelSetHash, level);
+    }
+
+    /// @notice Fix who is paid a registered label set's share (ADR-0069 draft 4, THREATS REV-1):
+    /// once, never changed, never by the revenue reporter. The revenue contract holds nothing for
+    /// a payee named later, so naming one cannot take what the set earned before.
+    function setLabelPayee(bytes32 labelSetHash, address payee) external onlyOwner {
+        if (payee == address(0)) revert ZeroValue();
+        if (labelSetLevel[labelSetHash] == 0) revert LabelSetUnregistered();
+        if (labelPayeeOf[labelSetHash] != address(0)) revert PayeeAlreadySet();
+        labelPayeeOf[labelSetHash] = payee;
+        emit LabelPayeeFixed(labelSetHash, payee);
     }
 
     /// @notice Set the floor of an already registered RECIPE metric's recipe (for a metric

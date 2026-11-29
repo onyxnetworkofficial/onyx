@@ -125,10 +125,10 @@ holds the metric for keeping it, and it is stated in Consequences.
 
 ### 4. The label payee
 
-The reporter no longer names label payees, and `setLabelPayee` and `labelHeld` are removed. The
-payee of a label set is fixed when the set is registered in `OnyxRegistry`:
-`registerLabelSet(labelSetHash, level, payee)`, by the registry owner (behind a multisig, plan
-step 5), once, like the level. `OnyxRevenue` reads it when it credits a fee. A set registered with
+The reporter no longer names label payees, and `OnyxRevenue.setLabelPayee` and `labelHeld` are
+removed. The payee of a label set is fixed in `OnyxRegistry` by the registry owner (behind a
+multisig, plan step 5): `OnyxRegistry.setLabelPayee(labelSetHash, payee)`, once, for a registered
+set, never changed (`registerLabelSet` keeps its two arguments, so no tool that calls it changes). `OnyxRevenue` reads it when it credits a fee. A set registered with
 no payee pays its label share to the treasury. Nothing is held for a payee named later, so naming
 one cannot take what the set earned before, and no sweep is needed to defend it (draft 3's 7-day
 delay is dropped). A stronger form, a payee the set's author signs, is a later step.
@@ -198,6 +198,32 @@ Review of draft 3 (2026-11-28):
 | L5 redeploy scope | Consequences |
 | N1-N3 | Encoding pinned (1.2) |
 
+## Built so far (2026-11-29, slice 1: the contract, not deployed)
+
+`contracts/src/OnyxRevenueV3.sol` holds the contract of this draft beside the live
+`OnyxRevenue` (nothing live changes): `OnyxShardForwarder` (the clone implementation, made in the
+constructor; `pull(asset)` only for the revenue contract), `forwarderOf` and `listForwarderOf`
+(the salts of section 1.2), `sweep`, `sweepMany` (an unregistered book skipped without pulling),
+`settleTo` (open), `announceList`, `sweepList` and `settleToList` (every member registered, equal
+shares, the remainder to the treasury), measured `pay`, `sweepUnallocated`, `rescue` and
+`rescueList`, and the label share read from the registry (`ILabelPayees`; none: the treasury).
+There is no `credit`, no reporter `settle`, no `setLabelPayee` and no `labelHeld`; the reporter
+only opens observation books. Tests (`contracts/test/OnyxRevenueV3.t.sol`, 9) cover the payment
+credited to the shard its address names, an unregistered shard's money waiting, the open settle,
+value sent to the contract going to the treasury, the list rules and split, the registry payee
+(nothing credited before a naming reaches a later payee), rescue and the forwarder's caller
+check.
+
+Gas measured in those tests (forge, the 1-miner, 1-validator book of the test): the first sweep
+of a shard, the clone included, 234,249; a later sweep 102,893; an open settle 140,754 (today's
+reporter `settle` is about 115,000 to 125,000); a list sweep of 16 shards 1,002,950. Slice 2
+(2026-11-29): `OnyxRegistry.labelPayeeOf` and the owner's once-only `setLabelPayee`, read by
+`OnyxRevenueV3` (`test_REV1_TheRegistryFixesTheLabelPayeeOnce`). Slice 3a (2026-11-29):
+`onyx_api::forwarder` derives both addresses in Rust, byte for byte as the contract (the same four
+addresses pinned on both sides: `rev1_rust_derives_the_contracts_addresses`,
+`test_REV1_RustDerivesTheSameAddresses`), and checks the list rule. Not built yet: the server's per-shard `payTo` with its `extra`,
+the client's check, the arrival proof on forwarders, and the facilitator check below.
+
 ## Before any code
 
 1. On Base Sepolia: a fresh, codeless address receives USDC, and the public facilitator's
@@ -207,7 +233,7 @@ Review of draft 3 (2026-11-28):
    (`test_Fork_ADR0069_ACodelessAddressReceivesAnAuthorizedPayment`). The facilitator half is not
    checked yet.
 2. Measure the gas of a clone, a first sweep, a later sweep, `sweepMany`, `settleTo`,
-   `announceList` and `sweepList` of 16 members. The hand estimates of review 2: about 41-45k gas
+   `announceList` and `sweepList` of 16 members (done for the contract of slice 1, above). The hand estimates of review 2: about 41-45k gas
    for the clone, 80-100k for a sweep, 170-190k for a first sweep. The clone is created at its
    first sweep, never at `register` (which is already near its gas cap for every final shard).
 
