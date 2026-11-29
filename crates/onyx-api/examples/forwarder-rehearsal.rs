@@ -131,8 +131,18 @@ async fn main() -> Res<()> {
     // 2. A metric list, announced once (the second call sends nothing).
     let mut list: Vec<Pair> = vec![(OBSERVATION_ROUND, a), (OBSERVATION_ROUND, b)];
     list.sort();
-    f.ensure_announced(&list).await?;
-    f.ensure_announced(&list).await?;
+    // Announced in the background (THREATS REV1-RV-4): ask until it is.
+    let mut tries = 0;
+    while !f.ensure_announced(&list).await? {
+        tries += 1;
+        if tries > 60 {
+            return Err("the list was not announced within a minute".into());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if !f.ensure_announced(&list).await? {
+        return Err("an announced list was not remembered".into());
+    }
     let list_fw = hex20(&pin.list_pay_to(&list).ok_or("list")?)?;
     println!("{}", json!({"step": "announce", "forwarder": ax(&list_fw)}));
 

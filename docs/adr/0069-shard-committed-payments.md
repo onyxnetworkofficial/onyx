@@ -259,8 +259,15 @@ served book is a member, keeps the list with a pending settle and owes a `sweepL
 `rev1_the_server_announces_a_list_once`, `rev1_settle_to_list_calldata_matches_cast`). The client
 takes only the forwarder of the list in `extra.onyx.list` and checks before signing that the list is
 announced and every member registered (`VerifiedPin::check_list`, also in `onyx-check`;
-`rev1_the_client_takes_and_checks_a_metric_list`); each member's recipe and `as_of` stay the
-caller's metric rules. With that the node takes `ONYX_REVENUE_FORWARDERS=on` (with self-settle).
+`rev1_the_client_takes_and_checks_a_metric_list`); after the paid read it refuses an answer from a
+shard outside the paid list (`client::answer_in_list`, THREATS REV1-RV-5,
+`rev1_a_paid_answer_comes_from_the_paid_list`). Before signing it checks each member's recipe and
+`as_of` too: the 402 body's `listMembers` carries every member's binding inputs and source
+reference, which the client hashes to the shard id and `sourceHash` itself
+(`client::check_list_members`). A payment for a list
+the server named within the payment window (420 s) is taken while each member is still a candidate,
+so a shard that finalizes between the 402 and the paid request does not void it (THREATS REV1-RV-6,
+`rev1_a_named_list_is_kept_for_the_payment_window`). With that the node takes `ONYX_REVENUE_FORWARDERS=on` (with self-settle).
 End to end (2026-11-29): `scripts/forwarder-anvil.sh` (in check-all) deploys `OnyxRevenueV3` on a
 local anvil and runs the Rust code against it: an observation read paid to the contract through
 the token, a list announced once and paid through `settleToList` (1,249 to each of two books after

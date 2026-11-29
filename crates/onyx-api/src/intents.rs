@@ -165,6 +165,12 @@ pub struct Intent {
     pub earliest: u64,
     /// When the intent was written (unix seconds, this server's clock).
     pub created: u64,
+    /// With ADR-0069 forwarders, where the payment was sent (the `payTo`:
+    /// a book's or a list's forwarder, or the revenue contract for an
+    /// observation); the resolver looks for it there and records no
+    /// receipt (THREATS REV1-RV-1, REV1-RV-7). `None`: the revenue
+    /// contract, with a receipt.
+    pub pay_to: Option<[u8; 20]>,
 }
 
 impl Intent {
@@ -195,17 +201,29 @@ impl Intent {
             valid_before,
             earliest,
             created,
+            pay_to: None,
         }
     }
 
+    /// The payment was sent to `to` (ADR-0069 forwarders, see
+    /// [`Intent::pay_to`]).
+    pub fn paid_to(mut self, to: [u8; 20]) -> Intent {
+        self.pay_to = Some(to);
+        self
+    }
+
     fn to_json(self) -> Value {
-        json!({
+        let mut v = json!({
             "receipt": self.receipt.to_json(),
             "validAfter": self.valid_after,
             "validBefore": self.valid_before,
             "earliest": self.earliest,
             "created": self.created,
-        })
+        });
+        if let Some(to) = self.pay_to {
+            v["payTo"] = json!(format!("0x{}", hex::encode(to)));
+        }
+        v
     }
 
     fn from_json(v: &Value) -> Option<Intent> {
@@ -217,6 +235,15 @@ impl Intent {
             valid_before: v.get("validBefore")?.as_u64()?,
             earliest: v.get("earliest").and_then(Value::as_u64).unwrap_or(old),
             created,
+            pay_to: match v.get("payTo") {
+                None => None,
+                Some(t) => Some(
+                    hex::decode(t.as_str()?.strip_prefix("0x")?)
+                        .ok()?
+                        .try_into()
+                        .ok()?,
+                ),
+            },
         })
     }
 
@@ -854,6 +881,8 @@ pub struct IntentResolver<T: JsonRpc> {
     revenue: [u8; 20],
     intents: Arc<IntentLog>,
     receipts: Arc<ReceiptLog>,
+    /// ADR-0069: where a recovered forwarder payment is queued for its sweep.
+    sweeps: Option<Arc<dyn crate::forwarder::SweepOwed>>,
     /// This server's clock (unix seconds), compared with the chain's.
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -883,6 +912,7 @@ impl<T: JsonRpc> IntentResolver<T> {
             revenue,
             intents,
             receipts,
+            sweeps: None,
             clock: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -890,6 +920,12 @@ impl<T: JsonRpc> IntentResolver<T> {
                     .unwrap_or(0)
             }),
         }
+    }
+
+    /// Queue a recovered forwarder payment for its sweep in `q` (ADR-0069).
+    pub fn with_sweeps(mut self, q: Arc<dyn crate::forwarder::SweepOwed>) -> Self {
+        self.sweeps = Some(q);
+        self
     }
 
     /// Compare the chain with `clock` instead of the system clock (tests,
@@ -924,9 +960,10 @@ impl<T: JsonRpc> IntentResolver<T> {
         let (mut recovered, mut expired, mut cancelled) = (Vec::new(), Vec::new(), Vec::new());
         let mut budget = MAX_LOG_CALLS_PER_PASS;
         for (id, i) in self.intents.due().into_iter().take(MAX_INTENTS_PER_PASS) {
+            // THREATS REV1-RV-1: looked for where it was sent.
             let p = Payment {
                 token: self.token,
-                revenue: self.revenue,
+                revenue: i.pay_to.unwrap_or(self.revenue),
                 from: i.receipt.payer,
                 nonce: i.receipt.nonce,
                 value: u128::from(i.receipt.amount),
@@ -943,6 +980,18 @@ impl<T: JsonRpc> IntentResolver<T> {
             .await;
             self.intents.set_cursor(id, cursor);
             match verdict {
+                // ADR-0069 (THREATS REV1-RV-1, REV1-RV-7): no receipt (there
+                // is no `credit`); a forwarder payment is queued for its sweep,
+                // one to the contract itself (an observation) is the
+                // treasury's through `sweepUnallocated`.
+                Ok(Verdict::Arrived(tx)) if i.pay_to.is_some() => {
+                    if let (Some(to), Some(q)) = (i.pay_to, &self.sweeps) {
+                        if to != self.revenue {
+                            q.owe_paid(to, i.receipt.round, i.receipt.shard.0);
+                        }
+                    }
+                    recovered.push((id, tx));
+                }
                 Ok(Verdict::Arrived(tx)) => {
                     // The receipt is on disk before the intent leaves: a
                     // crash in between records it twice, and the log keeps

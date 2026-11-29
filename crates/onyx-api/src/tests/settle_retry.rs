@@ -206,7 +206,6 @@ fn scripted(steps: &[Step], chain: &Arc<FakeToken>, check: bool) -> (Fixture, Ar
             Arc::new(crate::settle_check::ChainSettleCheck::new(
                 chain.clone(),
                 FAKE_TOKEN,
-                revenue,
             )) as Arc<dyn crate::settle_check::SettleCheck>
         }),
         ..Setup::default()
@@ -449,7 +448,7 @@ fn lagging_until(
             ..ApiConfig::default()
         },
         settle_check: Some(Arc::new(crate::settle_check::ChainSettleCheck::new(
-            node, FAKE_TOKEN, revenue,
+            node, FAKE_TOKEN,
         ))),
         ..Setup::default()
     });
@@ -804,7 +803,6 @@ async fn soak_1_a_self_crediting_facilitator_tells_the_identical_retry_to_wait()
                 Arc::new(crate::settle_check::ChainSettleCheck::new(
                     chain.clone(),
                     FAKE_TOKEN,
-                    revenue,
                 )) as Arc<dyn crate::settle_check::SettleCheck>
             }),
             ..Setup::default()

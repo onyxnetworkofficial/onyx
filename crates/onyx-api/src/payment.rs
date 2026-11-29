@@ -136,6 +136,10 @@ pub(super) struct Offer<'a> {
     /// section 3): with `ApiState::forwarders`, the list's forwarder is the
     /// `payTo`.
     pub(super) list: Option<Vec<crate::forwarder::Pair>>,
+    /// Each list member's binding inputs and source reference, in the 402
+    /// body as `listMembers` (THREATS REV1-RV-5): a client checks each
+    /// member's recipe and dates before it signs.
+    pub(super) members: Option<Value>,
 }
 
 impl<'a> Offer<'a> {
@@ -145,7 +149,14 @@ impl<'a> Offer<'a> {
             limits: None,
             book: None,
             list: None,
+            members: None,
         }
+    }
+
+    /// The facts of each list member, for the 402 body (THREATS REV1-RV-5).
+    pub(super) fn with_members(mut self, members: Value) -> Self {
+        self.members = Some(members);
+        self
     }
 
     /// The read is answered from one shard of `list` (a metric read).
@@ -181,6 +192,7 @@ pub(super) async fn authorize(
         limits,
         book,
         list,
+        members,
     } = offer;
     if state.payments.is_none() || price == 0 {
         return Ok(Gate::Free);
@@ -229,6 +241,12 @@ pub(super) async fn authorize(
             key,
         });
     }
+    // THREATS REV1-RV-2: a book read is sold only once the book is registered.
+    if let (Some(_), Some((round, shard))) = (state.forwarders.as_ref(), book) {
+        if !crate::book_registered(state, round, &shard.0).await? {
+            return Err(crate::book_not_registered().into());
+        }
+    }
     let mut requirements = pay.terms.requirements(price);
     // ADR-0069 slice 3b: the payment goes to the shard's own address.
     if let (Some(fw), Some((round, shard))) = (state.forwarders.as_ref(), book) {
@@ -259,6 +277,9 @@ pub(super) async fn authorize(
             .with_header(x402::PAYMENT_REQUIRED, x402::encode_header(&pr));
         if let Some(l) = &limits {
             e = e.with_field("limits", l.clone());
+        }
+        if let Some(m) = &members {
+            e = e.with_field("listMembers", m.clone());
         }
         e.into()
     };
@@ -761,13 +782,20 @@ pub(super) async fn finish(
     // happens next (a timeout, an error, a crash, a kill), the resolver can
     // tell from the chain whether this payment reached OnyxRevenue. If it
     // cannot be made durable, nothing is settled and the unit comes back.
-    let intent = intents::Intent::new(
+    let mut intent = intents::Intent::new(
         receipt,
         valid_after,
         valid_before,
         (state.clock)(),
         max_life,
     );
+    // ADR-0069 (THREATS REV1-RV-1): the resolver looks for the payment where
+    // it was sent, and records no receipt for it.
+    if state.forwarders.is_some() {
+        if let Some(to) = pay_to_of(&req.payment_requirements) {
+            intent = intent.paid_to(to);
+        }
+    }
     let in_use = || {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1071,7 +1099,11 @@ async fn after_unknown(
         CheckRead::Undecided(m) => Some(Err(m)),
     };
     let span = (earliest, valid_before);
-    match decided(read_use(st, check, receipt, span, false).await) {
+    // THREATS REV1-RV-1: the payment is looked for where it was sent (the
+    // `payTo`: the revenue contract, or a book's or a list's forwarder).
+    // The server built these requirements, so `payTo` always parses.
+    let to = pay_to_of(&req.payment_requirements).unwrap_or_default();
+    match decided(read_use(st, check, (receipt, to), span, false).await) {
         Some(Ok(s)) => return Ok(s),
         Some(Err(m)) => return Err(format!("{why}; {m}")),
         None => {}
@@ -1109,13 +1141,21 @@ async fn after_unknown(
     };
     // About one block, so a node one block behind has caught up (a).
     tokio::time::sleep(st.settle_recheck_wait()).await;
-    match decided(read_use(st, check, receipt, span, refused_as_used).await) {
+    match decided(read_use(st, check, (receipt, to), span, refused_as_used).await) {
         Some(Ok(s)) => Ok(s),
         Some(Err(m)) => Err(format!("{why}; {m}")),
         None => Err(format!(
             "{why}; the authorization is still unused (not re-sent again)"
         )),
     }
+}
+
+/// The `payTo` of `r` as 20 bytes.
+fn pay_to_of(r: &x402::PaymentRequirements) -> Option<[u8; 20]> {
+    hex::decode(r.pay_to.trim().trim_start_matches("0x"))
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 /// Whether a refused settle's reason says the authorization was already
@@ -1145,7 +1185,7 @@ enum CheckRead {
 async fn read_use(
     st: &ApiState,
     check: &dyn settle_check::SettleCheck,
-    receipt: &receipts::Receipt,
+    (receipt, to): (&receipts::Receipt, [u8; 20]),
     (earliest, latest): (u64, u64),
     used: bool,
 ) -> CheckRead {
@@ -1154,9 +1194,11 @@ async fn read_use(
     let wait = st.settle_recheck_wait();
     loop {
         let read = tokio::time::timeout_at(deadline, async {
-            match check.use_of(from, nonce, value, earliest, latest).await {
+            match check.use_of(from, to, nonce, value, earliest, latest).await {
                 Ok(arrival::UseOf::Unused) if used => {
-                    check.logged_use(from, nonce, value, earliest, latest).await
+                    check
+                        .logged_use(from, to, nonce, value, earliest, latest)
+                        .await
                 }
                 r => r,
             }

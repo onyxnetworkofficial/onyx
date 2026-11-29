@@ -201,8 +201,7 @@ fn the_supervisor_stop_timeout_covers_the_checked_facilitator_settle() {
     )
     .expect("state");
     let unchecked = state.stop_budget();
-    let state =
-        state.with_settle_check(Arc::new(ChainSettleCheck::new(rpc, [0x36; 20], [0x5e; 20])));
+    let state = state.with_settle_check(Arc::new(ChainSettleCheck::new(rpc, [0x36; 20])));
     let patience = config.facilitator_timeout * onyx_api::SETTLE_PATIENCE;
     // Two settles, two checks and the wait before the second check
     // (M7L3-R1-1): 50 s with the defaults.

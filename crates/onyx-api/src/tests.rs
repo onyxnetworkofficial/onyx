@@ -4916,7 +4916,8 @@ async fn rev1_a_read_names_its_shards_forwarder_as_pay_to() {
         Arc::try_unwrap(f.state)
             .ok()
             .expect("sole owner")
-            .with_forwarders(pin),
+            .with_forwarders(pin)
+            .with_book_registry(Arc::new(Registered(true))),
     );
     let uri = format!("/v1/proofs/1/{}/1", f.shard);
     let (s, h, _) = get(&f, &uri, &[]).await;
@@ -4963,9 +4964,9 @@ async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
         fn ensure_announced<'a>(
             &'a self,
             list: &'a [crate::forwarder::Pair],
-        ) -> BoxFuture<'a, Result<(), String>> {
+        ) -> BoxFuture<'a, Result<bool, String>> {
             self.0.lock().expect("lock").push(list.to_vec());
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(true) })
         }
     }
     let pin = crate::forwarder::ForwarderPin {
@@ -4978,11 +4979,35 @@ async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
         Arc::try_unwrap(f.state)
             .ok()
             .expect("sole owner")
-            .with_forwarders(pin),
+            .with_forwarders(pin)
+            .with_book_registry(Arc::new(Registered(true))),
     );
     let (s, _, b) = get(&f, uri, &[]).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
     assert_eq!(code(&b), Some("list_not_announced"));
+    // THREATS REV1-RV-4: a list still being announced answers 503, nothing waits in the request.
+    struct Later;
+    impl crate::forwarder::ListAnnouncer for Later {
+        fn ensure_announced<'a>(
+            &'a self,
+            _list: &'a [crate::forwarder::Pair],
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+    let mut l = fixture(true, mock());
+    l.state = Arc::new(
+        Arc::try_unwrap(l.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin)
+            .with_book_registry(Arc::new(Registered(true)))
+            .with_list_announcer(Arc::new(Later)),
+    );
+    let (s, h, b) = get(&l, uri, &[]).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(code(&b), Some("list_not_announced"));
+    assert!(h.get("retry-after").is_some());
 
     let ann = Arc::new(Ann(std::sync::Mutex::new(Vec::new())));
     let mut g = fixture(true, mock());
@@ -4991,14 +5016,41 @@ async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
             .ok()
             .expect("sole owner")
             .with_forwarders(pin)
-            .with_list_announcer(ann.clone()),
+            .with_list_announcer(ann.clone())
+            .with_book_registry(Arc::new(Registered(true))),
     );
-    let (s, h, _) = get(&g, uri, &[]).await;
+    let (s, h, challenge) = get(&g, uri, &[]).await;
     assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
     let pr: PaymentRequired =
         decode_header(h[x402::PAYMENT_REQUIRED].to_str().expect("ascii")).expect("challenge");
     let (rev, list) = crate::forwarder::list_of_extra(pr.accepts[0].extra.as_ref().expect("extra"))
         .expect("a list");
+    // THREATS REV1-RV-5: the 402 body describes each member, and the client
+    // checks the recipe and the dates of every one before it signs.
+    let def = flow_def(b"params one");
+    crate::client::check_list_members(&challenge, &list, &def, None, 0).expect("members");
+    let other = MetricDef {
+        recipe_id: keccak256(b"other recipe"),
+        ..flow_def(b"params one")
+    };
+    assert_eq!(
+        crate::client::check_list_members(&challenge, &list, &other, None, 0),
+        Err(VerifyError::NotRequested("recipe"))
+    );
+    assert_eq!(
+        crate::client::check_list_members(&challenge, &list, &def, None, 101),
+        Err(VerifyError::NotRequested("asOf older than min_as_of"))
+    );
+    let mut forged = challenge.clone();
+    forged["listMembers"][0]["bindingInputs"]["recipeId"] = json!(keccak256(b"x").to_string());
+    assert_eq!(
+        crate::client::check_list_members(&forged, &list, &def, None, 0),
+        Err(VerifyError::BindingMismatch),
+        "facts that do not hash to the shard"
+    );
+    let mut missing = challenge.clone();
+    missing["listMembers"] = json!([]);
+    assert!(crate::client::check_list_members(&missing, &list, &def, None, 0).is_err());
     assert_eq!(rev, pin.revenue);
     assert!(list.contains(&(1, g.shard.0)), "{list:?}");
     assert_eq!(Some(pr.accepts[0].pay_to.clone()), pin.list_pay_to(&list));
@@ -5006,6 +5058,38 @@ async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
     let sig = pay(&h, "payer a", 1);
     let (s, _, b) = get(&g, uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+
+    // THREATS REV1-RV-6: a second candidate finalizes after the 402. The
+    // fresh 402 names the longer list, and a payment for the list named
+    // before is still taken (its member is still a candidate).
+    let (s, h1, _) = get(&g, uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let older = add_shard_at(
+        &g,
+        2,
+        90,
+        b"params older",
+        Some(1_000),
+        &[row("entity:a", b"older a........")],
+    );
+    let (s, h2, _) = get(&g, uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let pr2: PaymentRequired =
+        decode_header(h2[x402::PAYMENT_REQUIRED].to_str().expect("ascii")).expect("challenge");
+    let (_, list2) = crate::forwarder::list_of_extra(pr2.accepts[0].extra.as_ref().expect("extra"))
+        .expect("list");
+    assert!(
+        list2.contains(&(2, older.shard.0)) && list2.len() == 2,
+        "{list2:?}"
+    );
+    let sig = pay(&h1, "payer a", 2);
+    let (s, _, b) = get(&g, uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // A list never named in a 402 is not taken: the fresh list is the offer.
+    g.state.named_lists.0.lock().expect("lock").clear();
+    let sig = pay(&h1, "payer a", 3);
+    let (s, _, _) = get(&g, uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
 }
 
 /// ADR-0069 with a facilitator that settles elsewhere (THREATS REV-1): with forwarders, a paid
@@ -5025,14 +5109,17 @@ async fn rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep() {
         fn owe_list(&self, list: Vec<crate::forwarder::Pair>) {
             self.lists.lock().expect("lock").push(list);
         }
+        fn owe_paid(&self, _to: [u8; 20], round: u64, shard: [u8; 32]) {
+            self.books.lock().expect("lock").push((round, shard));
+        }
     }
     struct Ann;
     impl crate::forwarder::ListAnnouncer for Ann {
         fn ensure_announced<'a>(
             &'a self,
             _list: &'a [crate::forwarder::Pair],
-        ) -> BoxFuture<'a, Result<(), String>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(true) })
         }
     }
     let pin = crate::forwarder::ForwarderPin {
@@ -5047,7 +5134,8 @@ async fn rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep() {
             .expect("sole owner")
             .with_forwarders(pin)
             .with_list_announcer(Arc::new(Ann))
-            .with_sweep_queue(q.clone()),
+            .with_sweep_queue(q.clone())
+            .with_book_registry(Arc::new(Registered(true))),
     );
     let uri = format!("/v1/proofs/1/{}/1", f.shard);
     let (s, h, _) = get(&f, &uri, &[]).await;
@@ -5074,4 +5162,49 @@ async fn rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep() {
     assert_eq!(lists.len(), 1);
     assert!(lists[0].contains(&(1, f.shard.0)));
     assert_eq!(f.state.receipts.pending(), 0);
+}
+
+/// A book registry that answers the same for every book (ADR-0069 tests).
+struct Registered(bool);
+
+impl crate::forwarder::BookRegistry for Registered {
+    fn is_registered<'a>(
+        &'a self,
+        _round: u64,
+        _shard: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        let yes = self.0;
+        Box::pin(async move { Ok(yes) })
+    }
+}
+
+/// THREATS REV1-RV-2, REV1-RV-3: with forwarders, a read of a book the revenue contract has
+/// not registered is not sold (503 `book_not_registered` before any 402: it could not be
+/// credited), and a metric read whose only candidate is unregistered names no list; with no
+/// registry at all the same holds (fail closed).
+#[tokio::test(start_paused = true)]
+async fn rev1_an_unregistered_book_is_not_sold() {
+    let pin = crate::forwarder::ForwarderPin {
+        revenue: [0x1d; 20],
+        implementation: [0x45; 20],
+    };
+    for registry in [Some(false), None] {
+        let mut f = fixture(true, mock());
+        let mut st = Arc::try_unwrap(f.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin);
+        if let Some(yes) = registry {
+            st = st.with_book_registry(Arc::new(Registered(yes)));
+        }
+        f.state = Arc::new(st);
+        let uri = format!("/v1/proofs/1/{}/1", f.shard);
+        let (s, h, b) = get(&f, &uri, &[]).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{registry:?}: {b}");
+        assert_eq!(code(&b), Some("book_not_registered"));
+        assert!(h.get(x402::PAYMENT_REQUIRED).is_none(), "no offer");
+        let (s, _, b) = get(&f, "/v1/metrics/test.flow?subject=entity:a", &[]).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{registry:?}: {b}");
+        assert_eq!(code(&b), Some("book_not_registered"));
+    }
 }

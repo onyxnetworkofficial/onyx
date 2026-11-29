@@ -376,7 +376,9 @@ pub struct SelfSettle<T: JsonRpc> {
     /// Announced lists whose forwarder holds such a payment (`sweepList`).
     owed_lists: Arc<Mutex<Vec<Vec<Pair>>>>,
     /// List forwarders known to be announced (ADR-0069 section 3).
-    announced: Arc<Mutex<std::collections::HashSet<[u8; 20]>>>,
+    announced: Arc<ListBook>,
+    /// Books read as registered (THREATS REV1-RV-2).
+    registered: Arc<KnownBooks>,
 }
 
 impl<T: JsonRpc> std::fmt::Debug for SelfSettle<T> {
@@ -422,7 +424,8 @@ impl<T: JsonRpc> SelfSettle<T> {
             forwarders: None,
             owed: Arc::new(Mutex::new(Vec::new())),
             owed_lists: Arc::new(Mutex::new(Vec::new())),
-            announced: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            announced: Arc::new(ListBook::default()),
+            registered: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -1031,7 +1034,10 @@ pub struct ForwarderKeeper<T: JsonRpc> {
     deadline: Duration,
     books: Mutex<Vec<(u64, Hash32)>>,
     lists: Mutex<Vec<Vec<Pair>>>,
-    announced: Mutex<std::collections::HashSet<[u8; 20]>>,
+    /// Announced lists by forwarder, so a recovered payment to one finds it.
+    announced: Arc<ListBook>,
+    /// Books read as registered.
+    registered: KnownBooks,
 }
 
 impl<T: JsonRpc> ForwarderKeeper<T> {
@@ -1044,7 +1050,8 @@ impl<T: JsonRpc> ForwarderKeeper<T> {
             deadline,
             books: Mutex::new(Vec::new()),
             lists: Mutex::new(Vec::new()),
-            announced: Mutex::new(std::collections::HashSet::new()),
+            announced: Arc::new(ListBook::default()),
+            registered: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1127,56 +1134,185 @@ impl<T: JsonRpc> forwarder::SweepOwed for ForwarderKeeper<T> {
             }
         }
     }
+
+    fn owe_paid(&self, to: [u8; 20], round: u64, shard: [u8; 32]) {
+        let own =
+            forwarder::forwarder_of(&self.pin.revenue, &self.pin.implementation, round, &shard);
+        if to == own {
+            return forwarder::SweepOwed::owe_book(self, round, shard);
+        }
+        let list = self
+            .announced
+            .known
+            .lock()
+            .ok()
+            .and_then(|a| a.get(&to).cloned());
+        match list {
+            Some(l) => forwarder::SweepOwed::owe_list(self, l),
+            // Announced before a restart: the list is on chain (ListAnnounced)
+            // and anyone can sweep it with it.
+            None => eprintln!(
+                "onyx-api: a payment reached forwarder 0x{} of a list this node no longer knows; sweep it with its list from ListAnnounced",
+                hex::encode(to)
+            ),
+        }
+    }
 }
 
-impl<T: JsonRpc> forwarder::ListAnnouncer for ForwarderKeeper<T> {
-    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(announce_once(
+impl<T: JsonRpc> forwarder::BookRegistry for ForwarderKeeper<T> {
+    fn is_registered<'a>(
+        &'a self,
+        round: u64,
+        shard: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(book_registered(
             &self.sender,
-            &self.pin,
-            &self.announced,
+            &self.pin.revenue,
+            &self.registered,
+            round,
+            shard,
+        ))
+    }
+}
+
+impl<T: JsonRpc> forwarder::BookRegistry for SelfSettle<T> {
+    fn is_registered<'a>(
+        &'a self,
+        round: u64,
+        shard: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(book_registered(
+            &self.sender,
+            &self.revenue,
+            &self.registered,
+            round,
+            shard,
+        ))
+    }
+}
+
+impl<T: JsonRpc + 'static> forwarder::ListAnnouncer for ForwarderKeeper<T> {
+    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(announce_once(
+            self.sender.clone(),
+            self.pin,
+            self.announced.clone(),
             list,
             self.deadline,
         ))
     }
 }
 
-/// Make sure `list` is announced in `pin.revenue`: remembered, or read on chain, or sent once.
-async fn announce_once<T: JsonRpc>(
+/// Books read as registered in `OnyxRevenueV3` (THREATS REV1-RV-2).
+type KnownBooks = Mutex<std::collections::HashSet<(u64, [u8; 32])>>;
+
+/// `books(round, shard).registered` of `revenue`, a positive answer kept in `known`.
+async fn book_registered<T: JsonRpc>(
     sender: &Sender<T>,
-    pin: &ForwarderPin,
-    announced: &Mutex<std::collections::HashSet<[u8; 20]>>,
+    revenue: &[u8; 20],
+    known: &KnownBooks,
+    round: u64,
+    shard: &[u8; 32],
+) -> Result<bool, String> {
+    if known.lock().is_ok_and(|k| k.contains(&(round, *shard))) {
+        return Ok(true);
+    }
+    let mut q = selector("books(uint64,bytes32)").to_vec();
+    q.extend_from_slice(&word_u128(u128::from(round)));
+    q.extend_from_slice(shard);
+    let w = sender.call(revenue, &q).await?;
+    if w.len() < 32 {
+        return Err("books(): not a book".into());
+    }
+    let yes = w[..31].iter().all(|b| *b == 0) && w[31] == 1;
+    if yes {
+        if let Ok(mut k) = known.lock() {
+            k.insert((round, *shard));
+        }
+    }
+    Ok(yes)
+}
+
+/// Least time between two `announceList` sends of one node (THREATS REV1-RV-4): an unpaid
+/// request may start one, so they are paced; a metric has at most 136 lists (16 candidates),
+/// so the total is bounded too.
+pub const ANNOUNCE_GAP: Duration = Duration::from_secs(10);
+
+/// The lists a node knows are announced, the ones being announced, and when the last
+/// announcement was sent.
+#[derive(Default)]
+pub struct ListBook {
+    known: Mutex<std::collections::HashMap<[u8; 20], Vec<Pair>>>,
+    in_flight: Mutex<std::collections::HashSet<[u8; 20]>>,
+    /// The runtime's clock, so a paused test clock paces it too.
+    last_send: Mutex<Option<tokio::time::Instant>>,
+}
+
+/// Whether `list` is announced in `pin.revenue` now: remembered, or read on chain. If not, an
+/// `announceList` is sent in the background, one at a time per list and at most one every
+/// [`ANNOUNCE_GAP`] (THREATS REV1-RV-4), and the answer is `false` (ask again shortly).
+async fn announce_once<T: JsonRpc + 'static>(
+    sender: Arc<Sender<T>>,
+    pin: ForwarderPin,
+    book: Arc<ListBook>,
     list: &[Pair],
     deadline: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let fw = forwarder::list_forwarder_of(&pin.revenue, &pin.implementation, list)
         .ok_or("not a list the contract takes")?;
-    if announced.lock().is_ok_and(|a| a.contains(&fw)) {
-        return Ok(());
+    if book.known.lock().is_ok_and(|a| a.contains_key(&fw)) {
+        return Ok(true);
     }
     let mut q = selector("announced(address)").to_vec();
     q.extend_from_slice(&word_addr(&fw));
     let on_chain = sender.call(&pin.revenue, &q).await?;
-    if on_chain.last().copied() != Some(1) {
-        sender
-            .send(&pin.revenue, &announce_list_calldata(list), 0, deadline)
-            .await
-            .map_err(|e| format!("announceList: {e}"))?;
+    if on_chain.last().copied() == Some(1) {
+        if let Ok(mut a) = book.known.lock() {
+            a.insert(fw, list.to_vec());
+        }
+        return Ok(true);
     }
-    if let Ok(mut a) = announced.lock() {
-        a.insert(fw);
+    {
+        let mut f = book.in_flight.lock().map_err(|_| "lock")?;
+        let mut last = book.last_send.lock().map_err(|_| "lock")?;
+        if f.contains(&fw) || last.is_some_and(|t| t.elapsed() < ANNOUNCE_GAP) {
+            return Ok(false);
+        }
+        f.insert(fw);
+        *last = Some(tokio::time::Instant::now());
     }
-    Ok(())
+    let list = list.to_vec();
+    tokio::spawn(async move {
+        let sent = sender
+            .send(&pin.revenue, &announce_list_calldata(&list), 0, deadline)
+            .await;
+        if sent.is_ok() {
+            if let Ok(mut a) = book.known.lock() {
+                a.insert(fw, list);
+            }
+        }
+        if let Ok(mut f) = book.in_flight.lock() {
+            f.remove(&fw);
+        }
+    });
+    Ok(false)
 }
 
 /// ADR-0069 section 3: the self-settling server announces a metric read's
 /// list itself (`announceList` is open and idempotent), once per list; a list
 /// already announced on chain sends nothing.
-impl<T: JsonRpc> forwarder::ListAnnouncer for SelfSettle<T> {
-    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<(), String>> {
+impl<T: JsonRpc + 'static> forwarder::ListAnnouncer for SelfSettle<T> {
+    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            let pin = self.forwarders.as_ref().ok_or("no forwarder pin")?;
-            announce_once(&self.sender, pin, &self.announced, list, self.deadline).await
+            let pin = *self.forwarders.as_ref().ok_or("no forwarder pin")?;
+            announce_once(
+                self.sender.clone(),
+                pin,
+                self.announced.clone(),
+                list,
+                self.deadline,
+            )
+            .await
         })
     }
 }
@@ -1366,6 +1502,8 @@ mod tests {
         arrive_at: Option<[u8; 20]>,
         /// `announced(address)` answers true.
         list_announced: bool,
+        /// `books(uint64,bytes32)` answers registered.
+        book_registered: bool,
     }
 
     fn topic(b: &[u8]) -> String {
@@ -1458,7 +1596,13 @@ mod tests {
                 "eth_call" => {
                     let data = params[0]["data"].as_str().unwrap_or_default().to_string();
                     let sel = |sig: &str| format!("0x{}", hex::encode(selector(sig)));
-                    if data.starts_with(&sel("announced(address)")) {
+                    if data.starts_with(&sel("books(uint64,bytes32)")) {
+                        Ok(json!(format!(
+                            "0x{:064x}{}",
+                            u8::from(self.book_registered),
+                            "00".repeat(32 * 7)
+                        )))
+                    } else if data.starts_with(&sel("announced(address)")) {
                         Ok(json!(format!("0x{:064x}", u8::from(self.list_announced))))
                     } else if data.starts_with(&sel("authorizationState(address,bytes32)")) {
                         Ok(json!(format!("0x{:064x}", u8::from(self.used))))
@@ -2566,23 +2710,39 @@ mod tests {
             .is_none());
     }
 
-    /// ADR-0069 section 3: a list not yet announced is announced with one `announceList`
-    /// and then remembered; one the contract already shows as announced sends nothing.
+    /// ADR-0069 section 3, THREATS REV1-RV-4: a list not yet announced answers "not yet" at
+    /// once and is announced in the background with one `announceList`, then remembered; a
+    /// second new list within `ANNOUNCE_GAP` is not sent (paced); one the contract already shows
+    /// as announced sends nothing.
     #[test]
     fn rev1_the_server_announces_a_list_once() {
         use crate::forwarder::ListAnnouncer;
         rt().block_on(async {
             let f = pinned(mining());
-            f.ensure_announced(&LIST).await.expect("announced");
-            f.ensure_announced(&LIST).await.expect("remembered");
+            assert!(!f.ensure_announced(&LIST).await.expect("read"), "not yet");
+            assert!(
+                !f.ensure_announced(&LIST).await.expect("read"),
+                "in flight: no second send"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(f.ensure_announced(&LIST).await.expect("read"), "announced");
             let sent = f.sender.rpc().sent.lock().expect("lock").clone();
             assert_eq!(sent.len(), 1, "one announceList");
             assert!(sent[0].contains("f3d2b9bb"));
+            // Another new list inside the gap waits its turn.
+            let other = [LIST[0]];
+            assert!(!f.ensure_announced(&other).await.expect("read"));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(f.sender.rpc().sent.lock().expect("lock").len(), 1, "paced");
+            tokio::time::sleep(ANNOUNCE_GAP).await;
+            assert!(!f.ensure_announced(&other).await.expect("read"), "sent now");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(f.sender.rpc().sent.lock().expect("lock").len(), 2);
             let g = pinned(Node {
                 list_announced: true,
                 ..mining()
             });
-            g.ensure_announced(&LIST).await.expect("already announced");
+            assert!(g.ensure_announced(&LIST).await.expect("already announced"));
             assert!(g.sender.rpc().sent.lock().expect("lock").is_empty());
             assert!(
                 with(mining()).ensure_announced(&LIST).await.is_err(),
@@ -2620,8 +2780,9 @@ mod tests {
             assert_eq!(sent.len(), 2);
             assert!(sent.iter().any(|t| t.contains("711dd9c6")), "sweepList");
             assert!(sent.iter().any(|t| t.contains("9143b752")), "sweepMany");
-            k.ensure_announced(&LIST).await.expect("announced");
-            k.ensure_announced(&LIST).await.expect("remembered");
+            assert!(!k.ensure_announced(&LIST).await.expect("read"), "started");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(k.ensure_announced(&LIST).await.expect("read"), "remembered");
             assert_eq!(
                 k.sender.rpc().sent.lock().expect("lock").len(),
                 3,
@@ -2637,6 +2798,44 @@ mod tests {
             assert_eq!(busy.sweep().await, 0);
             assert_eq!(busy.owed(), (1, 1), "kept for the next post");
             assert!(busy.sender.rpc().sent.lock().expect("lock").is_empty());
+        });
+    }
+
+    /// THREATS REV1-RV-2: the keeper and the self-settle read `books()`: a registered book is
+    /// remembered (asked once), an unregistered one is read again.
+    #[test]
+    fn rev1_a_book_is_read_as_registered_or_not() {
+        use crate::forwarder::BookRegistry;
+        rt().block_on(async {
+            let f = pinned(Node {
+                book_registered: true,
+                ..mining()
+            });
+            assert!(f.is_registered(BOOK.0, &BOOK.1 .0).await.expect("read"));
+            assert!(f
+                .is_registered(BOOK.0, &BOOK.1 .0)
+                .await
+                .expect("remembered"));
+            let g = pinned(mining());
+            assert!(!g.is_registered(BOOK.0, &BOOK.1 .0).await.expect("read"));
+            let sender = Sender::new(
+                Node {
+                    book_registered: true,
+                    ..mining()
+                },
+                84_532,
+                OPERATOR,
+            )
+            .expect("key");
+            let k = ForwarderKeeper::new(
+                Arc::new(sender),
+                ForwarderPin {
+                    revenue: REVENUE,
+                    implementation: IMPL,
+                },
+                Duration::from_millis(40),
+            );
+            assert!(k.is_registered(BOOK.0, &BOOK.1 .0).await.expect("read"));
         });
     }
 

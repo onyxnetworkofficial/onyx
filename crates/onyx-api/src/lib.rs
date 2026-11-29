@@ -455,10 +455,17 @@ pub struct ApiState {
     /// (ADR-0069 section 3); with `forwarders` and none, metric reads answer
     /// 503. Set with [`ApiState::with_list_announcer`].
     pub announcer: Option<Arc<dyn forwarder::ListAnnouncer>>,
+    /// The metric lists named in a 402 within the payment window (THREATS
+    /// REV1-RV-6).
+    pub named_lists: Arc<forwarder::NamedLists>,
     /// Where a payment a facilitator sent to a forwarder is queued for its
     /// sweep (ADR-0069 with `ONYX_PAYMENTS=facilitator`): no receipt is
     /// recorded for it. Set with [`ApiState::with_sweep_queue`].
     pub sweeps: Option<Arc<dyn forwarder::SweepOwed>>,
+    /// Which books `OnyxRevenueV3` has registered (ADR-0069, THREATS
+    /// REV1-RV-2, REV1-RV-3): with `forwarders` and none, a book read or a
+    /// metric list answers 503. Set with [`ApiState::with_book_registry`].
+    pub books: Option<Arc<dyn forwarder::BookRegistry>>,
     /// Unix-seconds clock.
     pub clock: Clock,
     /// Public base URL, used in the x402 `resource.url` (no trailing slash).
@@ -575,7 +582,9 @@ impl ApiState {
             settle_check: None,
             forwarders: None,
             announcer: None,
+            named_lists: Arc::new(forwarder::NamedLists::default()),
             sweeps: None,
+            books: None,
             prepaid: None,
             observe: None,
             storage: None,
@@ -673,6 +682,13 @@ impl ApiState {
     /// (ADR-0069 section 3).
     pub fn with_list_announcer(mut self, a: Arc<dyn forwarder::ListAnnouncer>) -> Self {
         self.announcer = Some(a);
+        self
+    }
+
+    /// Read whether a book is registered in `OnyxRevenueV3` from `r` before
+    /// a read of it is sold or it enters a metric list (ADR-0069).
+    pub fn with_book_registry(mut self, r: Arc<dyn forwarder::BookRegistry>) -> Self {
+        self.books = Some(r);
         self
     }
 
@@ -2477,18 +2493,44 @@ async fn metric_reply(
             {
                 continue;
             }
+            // THREATS REV1-RV-3: only a registered book can be credited.
+            if !book_registered(state, meta.round, &meta.shard.0).await? {
+                continue;
+            }
             list.push((meta.round, meta.shard.0));
             held.push(meta.clone());
         }
+        if list.is_empty() {
+            return Err(book_not_registered().into());
+        }
         list.sort();
         list.dedup();
+        // THREATS REV1-RV-6: a payment for a list named within the payment
+        // window is taken while each member is still a candidate, so a
+        // candidate that finalized after the 402 does not void it.
+        if let Some(paid) = paid_list_of(state, headers) {
+            if paid != list
+                && state.named_lists.named(&paid)
+                && paid.iter().all(|p| list.binary_search(p).is_ok())
+            {
+                held.retain(|m| paid.binary_search(&(m.round, m.shard.0)).is_ok());
+                list = paid;
+            }
+        }
         let Some(announcer) = state.announcer.as_ref() else {
             return Err(list_unavailable("this server names no list forwarder").into());
         };
-        if let Err(e) = announcer.ensure_announced(&list).await {
-            return Err(list_unavailable(&e).into());
+        match announcer.ensure_announced(&list).await {
+            Ok(true) => {}
+            // THREATS REV1-RV-4: announced in the background, never inside
+            // an unpaid request.
+            Ok(false) => return Err(list_unavailable("it is being announced").into()),
+            Err(e) => return Err(list_unavailable(&e).into()),
         }
-        offer = offer.for_list(list);
+        state.named_lists.name(&list);
+        offer = offer
+            .for_list(list)
+            .with_members(Value::Array(held.iter().map(member_facts).collect()));
         members = Some(held);
     }
     let gate = authorize(
@@ -2510,6 +2552,77 @@ async fn metric_reply(
     let etag = format!("\"{}:{i}\"", root.root);
     let body = metric_body(&metric, &q.subject, &meta, &root, &l, i, state, serving)?;
     Ok(finish(state, gate, (meta.round, meta.shard), body, etag, false).await)
+}
+
+/// Whether `OnyxRevenueV3` registered book `(round, shard)`; an unreadable
+/// answer, or no registry configured, is a 503 (never a sale it cannot
+/// credit).
+pub(crate) async fn book_registered(
+    state: &ApiState,
+    round: u64,
+    shard: &[u8; 32],
+) -> Result<bool, Box<Response>> {
+    let Some(b) = state.books.as_ref() else {
+        return Err(book_not_registered().into());
+    };
+    b.is_registered(round, shard).await.map_err(|e| {
+        let r: Box<Response> = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "book_not_registered",
+            format!("whether this shard is registered could not be read ({e}); retry shortly"),
+        )
+        .with_header("retry-after", "10".to_string())
+        .into();
+        r
+    })
+}
+
+/// 503 for a read of a book `OnyxRevenueV3` has not registered (ADR-0069,
+/// THREATS REV1-RV-2): it could not be credited, so it is not sold.
+/// A metric list member's facts for the 402 body (THREATS REV1-RV-5): its
+/// binding inputs, whose hash is the shard id, and the source reference whose
+/// hash is `sourceHash` (it pins the snapshot, so `asOf`). A client checks
+/// each against the metric it asked for before it signs
+/// ([`client::check_list_members`]).
+fn member_facts(meta: &ShardMeta) -> Value {
+    let b = &meta.binding;
+    json!({
+        "round": meta.round,
+        "shard": meta.shard.to_string(),
+        "bindingInputs": {
+            "recipeId": b.recipe_id.to_string(),
+            "runtimeHash": b.runtime_hash.to_string(),
+            "labelSetHash": b.label_set_hash.to_string(),
+            "sourceHash": b.source_hash.to_string(),
+            "schemaId": b.schema_id.to_string(),
+            "rightsHash": b.rights_hash.to_string(),
+        },
+        "shardInputs": {
+            "paramsHash": b.params_hash.to_string(),
+            "registryRoot": b.registry_root.to_string(),
+        },
+        "sourceRef": hex0x(&borsh::to_vec(&meta.source).unwrap_or_default()),
+    })
+}
+
+/// The list a metric payment names in `accepted.extra.onyx.list`, if it names
+/// this server's pinned contract (THREATS REV1-RV-6); `None` for no payment or
+/// any other shape (the payment check refuses those).
+fn paid_list_of(state: &ApiState, headers: &HeaderMap) -> Option<Vec<forwarder::Pair>> {
+    let pin = state.forwarders.as_ref()?;
+    let sig = headers.get(x402::PAYMENT_SIGNATURE)?.to_str().ok()?;
+    let p: x402::PaymentPayload = x402::decode_header(sig).ok()?;
+    let (revenue, list) = forwarder::list_of_extra(p.accepted.extra.as_ref()?)?;
+    (revenue == pin.revenue).then_some(list)
+}
+
+pub(crate) fn book_not_registered() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "book_not_registered",
+        "this shard is not registered in the revenue contract yet, so it is not sold; retry later",
+    )
+    .with_header("retry-after", "60".to_string())
 }
 
 /// 503 for a metric read whose candidate list could not be announced
@@ -3019,6 +3132,7 @@ async fn observation_reply(
             limits: Some(observations::limits_json(false)),
             book: None,
             list: None,
+            members: None,
         },
         price,
         Pass::Row,

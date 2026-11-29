@@ -843,18 +843,7 @@ fn check_parts(
 ) -> Result<Parts, VerifyError> {
     check_keys(body, expect)?;
     let v = &body["verify"];
-    let i = &v["bindingInputs"];
-    let s = &v["shardInputs"];
-    let inputs = ShardBinding {
-        recipe_id: h32(&i["recipeId"], "recipeId")?,
-        runtime_hash: h32(&i["runtimeHash"], "runtimeHash")?,
-        label_set_hash: h32(&i["labelSetHash"], "labelSetHash")?,
-        source_hash: h32(&i["sourceHash"], "sourceHash")?,
-        schema_id: h32(&i["schemaId"], "schemaId")?,
-        rights_hash: h32(&i["rightsHash"], "rightsHash")?,
-        params_hash: h32(&s["paramsHash"], "paramsHash")?,
-        registry_root: h32(&s["registryRoot"], "registryRoot")?,
-    };
+    let inputs = binding_inputs(v)?;
     let round = u64_of(&v["round"], "round")?;
     let shard = h32(&v["shard"], "shard")?;
     let root = h32(&v["root"], "root")?;
@@ -1127,6 +1116,68 @@ fn check_echoes(
     Ok(())
 }
 
+/// The binding inputs of a verify block or a list member (`bindingInputs`
+/// and `shardInputs`).
+fn binding_inputs(v: &Value) -> Result<ShardBinding, VerifyError> {
+    let i = &v["bindingInputs"];
+    let s = &v["shardInputs"];
+    Ok(ShardBinding {
+        recipe_id: h32(&i["recipeId"], "recipeId")?,
+        runtime_hash: h32(&i["runtimeHash"], "runtimeHash")?,
+        label_set_hash: h32(&i["labelSetHash"], "labelSetHash")?,
+        source_hash: h32(&i["sourceHash"], "sourceHash")?,
+        schema_id: h32(&i["schemaId"], "schemaId")?,
+        rights_hash: h32(&i["rightsHash"], "rightsHash")?,
+        params_hash: h32(&s["paramsHash"], "paramsHash")?,
+        registry_root: h32(&s["registryRoot"], "registryRoot")?,
+    })
+}
+
+/// THREATS REV1-RV-5 (ADR-0069 section 5.3), before signing a metric read's
+/// payment: every member of the paid `list` is named in the 402 body's
+/// `listMembers` with binding inputs whose hash is the member's shard id and
+/// a source reference whose hash is its `sourceHash`, and each computes the
+/// metric `def` over a snapshot ending within `[min_as_of, as_of]`. A list
+/// holding another metric's shards, or shards outside the asked dates, is
+/// refused, so no payment is split to them.
+pub fn check_list_members(
+    challenge: &Value,
+    list: &[crate::forwarder::Pair],
+    def: &MetricDef<'_>,
+    as_of: Option<u64>,
+    min_as_of: u64,
+) -> Result<(), VerifyError> {
+    let named = challenge["listMembers"]
+        .as_array()
+        .ok_or(VerifyError::Malformed("listMembers"))?;
+    if list.is_empty() {
+        return Err(VerifyError::Malformed("an empty list"));
+    }
+    for (round, shard) in list {
+        let m = named
+            .iter()
+            .find(|m| {
+                m["round"].as_u64() == Some(*round)
+                    && h32(&m["shard"], "shard").is_ok_and(|s| s.0 == *shard)
+            })
+            .ok_or(VerifyError::NotRequested(
+                "a list member the 402 does not describe",
+            ))?;
+        let inputs = binding_inputs(m)?;
+        if inputs.shard_id().0 != *shard {
+            return Err(VerifyError::BindingMismatch);
+        }
+        let source_bytes = bytes(&m["sourceRef"], "sourceRef")?;
+        if keccak256(&source_bytes) != inputs.source_hash {
+            return Err(VerifyError::BindingMismatch);
+        }
+        let source = SourceRef::try_from_slice(&source_bytes)
+            .map_err(|_| VerifyError::Malformed("sourceRef"))?;
+        check_metric_facts(def, as_of, min_as_of, &inputs, &source)?;
+    }
+    Ok(())
+}
+
 /// The shard computes the metric the client means, over data no newer than
 /// `as_of` (M7-L40-F1) and no older than `min_as_of` (PLAN q14 a,
 /// M7-L41-F1). `asOf` must be the end of the pinned snapshot.
@@ -1138,6 +1189,23 @@ fn check_metric(
     inputs: &ShardBinding,
     source: &SourceRef,
 ) -> Result<(), VerifyError> {
+    let end = check_metric_facts(def, as_of, min_as_of, inputs, source)?;
+    if body["asOf"].as_u64() != Some(end) {
+        return Err(VerifyError::Malformed("asOf differs from the snapshot"));
+    }
+    Ok(())
+}
+
+/// [`check_metric`] without the answer: the binding inputs and the source
+/// reference match `def` and the snapshot ends within `[min_as_of, as_of]`;
+/// the snapshot's end.
+fn check_metric_facts(
+    def: &MetricDef<'_>,
+    as_of: Option<u64>,
+    min_as_of: u64,
+    inputs: &ShardBinding,
+    source: &SourceRef,
+) -> Result<u64, VerifyError> {
     if source.source.0 != def.source {
         return Err(VerifyError::NotRequested("source"));
     }
@@ -1161,16 +1229,13 @@ fn check_metric(
     }
     check_window(&source.snapshot, def)?;
     let end = snapshot_end(&source.snapshot);
-    if body["asOf"].as_u64() != Some(end) {
-        return Err(VerifyError::Malformed("asOf differs from the snapshot"));
-    }
     if as_of.is_some_and(|max| end > max) {
         return Err(VerifyError::NotRequested("asOf"));
     }
     if end < min_as_of {
         return Err(VerifyError::NotRequested("asOf older than min_as_of"));
     }
-    Ok(())
+    Ok(end)
 }
 
 /// The snapshot is on the metric's chain and covers its kind of window
@@ -2541,6 +2606,23 @@ impl PayToPin {
     }
 }
 
+/// THREATS REV1-RV-5 (ADR-0069 section 5.3), after a paid metric read: the
+/// shard that answered (`round`, `shard` of the body, which [`ClientNode::verify`]
+/// ties to the proof bundle and checks against the metric's recipe and dates)
+/// is a member of the list the payment was split over. An answer from any
+/// other book is refused: the buyer paid for that list's books.
+pub fn answer_in_list(body: &Value, list: &[crate::forwarder::Pair]) -> Result<(), VerifyError> {
+    let round = u64_of(&body["round"], "round")?;
+    let shard = h32(&body["shard"], "shard")?;
+    if list.iter().any(|(r, s)| *r == round && *s == shard.0) {
+        Ok(())
+    } else {
+        Err(VerifyError::NotRequested(
+            "an answer from a book outside the paid list",
+        ))
+    }
+}
+
 /// The (round, shard) a read URL names in its path: `/v1/proofs/{round}/{shard}/{index}` or
 /// `/v1/export/{round}/{shard}` (ADR-0069 section 3). Scheme, host and query are ignored.
 pub fn book_of_url(url: &str) -> Option<(u64, [u8; 32])> {
@@ -2733,7 +2815,14 @@ impl VerifiedPin {
             }
             match self.paid_book(r, url) {
                 Some((round, shard)) => Some(fw(round, &shard)),
-                None if url.contains("/v1/settlement/") => None,
+                // THREATS REV1-RV-8: a proof, export or settlement read
+                // whose book cannot be read pays nothing, never the contract.
+                None if ["/v1/settlement/", "/v1/proofs/", "/v1/export/"]
+                    .iter()
+                    .any(|r| url.contains(r)) =>
+                {
+                    None
+                }
                 None => Some(p.pay_to),
             }
         };
@@ -3067,6 +3156,16 @@ mod pin_tests {
             v.select_for(&challenge(&fw_hex), s_url).is_err(),
             "no extra.onyx"
         );
+        // THREATS REV1-RV-8: a proof or export URL whose book cannot be read pays nothing.
+        assert!(v
+            .select_for(
+                &challenge(REVENUE),
+                "https://api.example/v1/proofs/3/0xzz/1"
+            )
+            .is_err());
+        assert!(v
+            .select_for(&challenge(REVENUE), "https://api.example/v1/export/x/y")
+            .is_err());
         // Observations and other reads pay the contract.
         let o_url = "https://api.example/v1/observations/x";
         assert!(v.select_for(&challenge(REVENUE), o_url).is_ok());
@@ -3133,6 +3232,25 @@ mod pin_tests {
     /// ADR-0069 section 5.3 for a metric read: the client takes only the forwarder of the list
     /// in `extra.onyx.list` (naming the pinned contract), and before signing checks the list is
     /// announced and every member registered on its own node.
+    #[test]
+    fn rev1_a_paid_answer_comes_from_the_paid_list() {
+        let list = vec![(7u64, [0xaa; 32]), (9u64, [0xbb; 32])];
+        let body = |round: Value, shard: &str| json!({"round": round, "shard": shard});
+        let aa = format!("0x{}", "aa".repeat(32));
+        let bb = format!("0x{}", "bb".repeat(32));
+        assert!(answer_in_list(&body(json!(7), &aa), &list).is_ok());
+        assert!(answer_in_list(&body(json!(9), &bb), &list).is_ok());
+        // The right shard in another round, or another shard: refused.
+        assert!(matches!(
+            answer_in_list(&body(json!(9), &aa), &list),
+            Err(VerifyError::NotRequested(_))
+        ));
+        let cc = format!("0x{}", "cc".repeat(32));
+        assert!(answer_in_list(&body(json!(7), &cc), &list).is_err());
+        assert!(answer_in_list(&json!({}), &list).is_err(), "no shard named");
+        assert!(answer_in_list(&body(json!(7), &aa), &[]).is_err());
+    }
+
     #[test]
     fn rev1_the_client_takes_and_checks_a_metric_list() {
         let mut m = manifest(keccak256(CODE).0);

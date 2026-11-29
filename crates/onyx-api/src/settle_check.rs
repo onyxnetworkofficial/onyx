@@ -41,12 +41,15 @@ use crate::x402::BoxFuture;
 
 /// Reads what became of an authorization (see the module docs).
 pub trait SettleCheck: Send + Sync {
-    /// What became of the authorization `nonce` of `from` for `value`,
-    /// searching blocks whose timestamps lie in `earliest..=latest` (unix
-    /// seconds, chain time). An error is never a "no".
+    /// What became of the authorization `nonce` of `from` for `value`, paid
+    /// to `to` (the `payTo`: the revenue contract, or with ADR-0069 a book's
+    /// or a list's forwarder; THREATS REV1-RV-1), searching blocks whose
+    /// timestamps lie in `earliest..=latest` (unix seconds, chain time). An
+    /// error is never a "no".
     fn use_of<'a>(
         &'a self,
         from: [u8; 20],
+        to: [u8; 20],
         nonce: [u8; 32],
         value: u128,
         earliest: u64,
@@ -60,6 +63,7 @@ pub trait SettleCheck: Send + Sync {
     fn logged_use<'a>(
         &'a self,
         from: [u8; 20],
+        to: [u8; 20],
         nonce: [u8; 32],
         value: u128,
         earliest: u64,
@@ -67,21 +71,17 @@ pub trait SettleCheck: Send + Sync {
     ) -> BoxFuture<'a, Result<UseOf, String>>;
 }
 
-/// [`SettleCheck`] against the token and `OnyxRevenue` through a node.
+/// [`SettleCheck`] against the token through a node; each check names the
+/// address the payment was made to.
 pub struct ChainSettleCheck<T: JsonRpc> {
     rpc: T,
     token: [u8; 20],
-    revenue: [u8; 20],
 }
 
 impl<T: JsonRpc> ChainSettleCheck<T> {
-    /// Check payments in `token` (EIP-3009) to `revenue` through `rpc`.
-    pub fn new(rpc: T, token: [u8; 20], revenue: [u8; 20]) -> Self {
-        ChainSettleCheck {
-            rpc,
-            token,
-            revenue,
-        }
+    /// Check payments in `token` (EIP-3009) through `rpc`.
+    pub fn new(rpc: T, token: [u8; 20]) -> Self {
+        ChainSettleCheck { rpc, token }
     }
 }
 
@@ -89,6 +89,7 @@ impl<T: JsonRpc> SettleCheck for ChainSettleCheck<T> {
     fn use_of<'a>(
         &'a self,
         from: [u8; 20],
+        to: [u8; 20],
         nonce: [u8; 32],
         value: u128,
         earliest: u64,
@@ -97,7 +98,7 @@ impl<T: JsonRpc> SettleCheck for ChainSettleCheck<T> {
         Box::pin(async move {
             let p = Payment {
                 token: self.token,
-                revenue: self.revenue,
+                revenue: to,
                 from,
                 nonce,
                 value,
@@ -109,6 +110,7 @@ impl<T: JsonRpc> SettleCheck for ChainSettleCheck<T> {
     fn logged_use<'a>(
         &'a self,
         from: [u8; 20],
+        to: [u8; 20],
         nonce: [u8; 32],
         value: u128,
         earliest: u64,
@@ -117,7 +119,7 @@ impl<T: JsonRpc> SettleCheck for ChainSettleCheck<T> {
         Box::pin(async move {
             let p = Payment {
                 token: self.token,
-                revenue: self.revenue,
+                revenue: to,
                 from,
                 nonce,
                 value,

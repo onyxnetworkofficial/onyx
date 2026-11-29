@@ -951,3 +951,71 @@ fn the_span_is_the_authorizations_bounded_life() {
     let late_after = Intent::new(r, 99_900, 100_000, 99_950, LIFE);
     assert_eq!(late_after.earliest, 99_900);
 }
+
+/// ADR-0069 (THREATS REV1-RV-1, REV1-RV-7): an intent paid to a forwarder is looked for there:
+/// it is recovered with no receipt (OnyxRevenueV3 has no `credit`) and the forwarder is queued
+/// for its sweep; one paid to the contract itself (an observation) is recovered with no receipt
+/// and nothing queued; a payment that went to the contract while the intent names a forwarder is
+/// not this payment; and the journal keeps the destination.
+#[test]
+fn rev1_an_intent_paid_to_a_forwarder_is_recovered_there_with_no_receipt() {
+    /// (forwarder, round, shard) of each payment owed a sweep.
+    type Owed = ([u8; 20], u64, [u8; 32]);
+    #[derive(Default)]
+    struct Q(std::sync::Mutex<Vec<Owed>>);
+    impl crate::forwarder::SweepOwed for Q {
+        fn owe_book(&self, _round: u64, _shard: [u8; 32]) {}
+        fn owe_list(&self, _list: Vec<crate::forwarder::Pair>) {}
+        fn owe_paid(&self, to: [u8; 20], round: u64, shard: [u8; 32]) {
+            self.0.lock().expect("lock").push((to, round, shard));
+        }
+    }
+    let fw = [0xf0; 20];
+    let q = Arc::new(Q::default());
+
+    let intents = Arc::new(IntentLog::new());
+    let receipts = Arc::new(ReceiptLog::new());
+    let i = intent(1, VB).paid_to(fw);
+    assert_eq!(
+        Intent::from_json(&i.to_json()),
+        Some(i),
+        "the journal keeps payTo"
+    );
+    released(&intents, i);
+    let chain = Chain::at(VB - 10).pay(1, fw, VB - 30);
+    let r = rt().block_on(
+        resolver(chain, &intents, &receipts)
+            .with_sweeps(q.clone())
+            .resolve_once(),
+    );
+    assert_eq!(r.recovered, 1);
+    assert_eq!(receipts.pending(), 0, "no receipt for a forwarder payment");
+    assert_eq!(
+        q.0.lock().expect("lock").clone(),
+        vec![(fw, i.receipt.round, i.receipt.shard.0)]
+    );
+
+    let intents = Arc::new(IntentLog::new());
+    let receipts = Arc::new(ReceiptLog::new());
+    released(&intents, intent(2, VB).paid_to(REVENUE));
+    let chain = Chain::at(VB - 10).pay(2, REVENUE, VB - 30);
+    let r = rt().block_on(
+        resolver(chain, &intents, &receipts)
+            .with_sweeps(q.clone())
+            .resolve_once(),
+    );
+    assert_eq!(r.recovered, 1, "an observation paid to the contract");
+    assert_eq!(receipts.pending(), 0);
+    assert_eq!(q.0.lock().expect("lock").len(), 1, "nothing to sweep");
+
+    let intents = Arc::new(IntentLog::new());
+    let receipts = Arc::new(ReceiptLog::new());
+    released(&intents, intent(3, VB).paid_to(fw));
+    let chain = Chain::at(VB - 10).pay(3, REVENUE, VB - 30);
+    let r = rt().block_on(resolver(chain, &intents, &receipts).resolve_once());
+    assert_eq!(
+        r.recovered, 0,
+        "paid to the contract, not to the intent's forwarder"
+    );
+    assert_eq!(receipts.pending(), 0);
+}

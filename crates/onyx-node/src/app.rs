@@ -917,7 +917,9 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         // ADR-0069 section 3: the self-settling node announces metric lists
         // with its own key before it names them.
         if let Some(f) = &settle {
-            state = state.with_list_announcer(f.clone());
+            state = state
+                .with_list_announcer(f.clone())
+                .with_book_registry(f.clone());
         }
     }
     // ROADMAP S7: the prepaid pass sends with the reporter's own sender (one nonce sequence).
@@ -959,7 +961,8 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
                         ));
                         state = state
                             .with_list_announcer(keeper.clone())
-                            .with_sweep_queue(keeper.clone());
+                            .with_sweep_queue(keeper.clone())
+                            .with_book_registry(keeper.clone());
                         r = r.with_keeper(keeper);
                     }
                     Some(Arc::new(r))
@@ -1100,19 +1103,21 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
             // unknown is checked against the token before it is re-sent or
             // given up (`onyx_api::settle_check`).
             if c.payments == PaymentMode::Facilitator {
-                state = state.with_settle_check(Arc::new(ChainSettleCheck::new(
-                    rpc(&c),
-                    usdc,
-                    revenue,
-                )));
+                state = state.with_settle_check(Arc::new(ChainSettleCheck::new(rpc(&c), usdc)));
             }
-            let resolver = Arc::new(IntentResolver::new(
+            let mut resolver = IntentResolver::new(
                 rpc(&c),
                 usdc,
                 revenue,
                 state.intents.clone(),
                 state.receipts.clone(),
-            ));
+            );
+            // ADR-0069 (THREATS REV1-RV-1): a recovered forwarder payment is
+            // queued for its sweep, not turned into a receipt.
+            if let Some(q) = state.sweeps.clone() {
+                resolver = resolver.with_sweeps(q);
+            }
+            let resolver = Arc::new(resolver);
             Some(resolver.spawn(c.reporter_every))
         }
         _ => return Err("payments need the deployment's revenue and usdc addresses".into()),

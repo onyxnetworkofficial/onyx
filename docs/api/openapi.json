@@ -2973,7 +2973,7 @@
           "error"
         ],
         "additionalProperties": true,
-        "description": "Every error. Some carry fields beside `error` (`limits` on a level-2 402, `route` on a refused submission, `reason` on track and signed refusals, `last` and `price` on a `prepaid_refused` with the wrong total; `fee` and `asset` on a `relay_fee_required`; `tx` on a `relay_reverted` or `relay_pending`)."
+        "description": "Every error. Some carry fields beside `error` (`limits` on a level-2 402, `listMembers` on a metric 402 that pays a list of candidates (each member's `round`, `shard`, `bindingInputs`, `shardInputs` and `sourceRef`, for the client's check before it signs; ADR-0069 section 5.3), `route` on a refused submission, `reason` on track and signed refusals, `last` and `price` on a `prepaid_refused` with the wrong total; `fee` and `asset` on a `relay_fee_required`; `tx` on a `relay_reverted` or `relay_pending`)."
       },
       "Export": {
         "type": "object",
@@ -7314,6 +7314,10 @@
     "observe_payment_required": {
       "status": 402,
       "description": "No round settled this level-2 subject yet; `observe` offers one for a prepaid hold (price, deadline, that the value becomes public, the refund rule)."
+    },
+    "book_not_registered": {
+      "status": 503,
+      "description": "With per-shard forwarders (ADR-0069), a read of a shard the revenue contract has not registered yet, or a metric read with no registered candidate; nothing was charged, retry after `Retry-After`."
     },
     "list_not_announced": {
       "status": 503,

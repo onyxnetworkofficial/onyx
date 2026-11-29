@@ -2909,7 +2909,8 @@ async fn serve_and_check(
     if let (Some(pin), Some(f)) = (forwarders, &settle) {
         state = state
             .with_forwarders(pin)
-            .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
+            .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>)
+            .with_book_registry(f.clone() as Arc<dyn onyx_api::forwarder::BookRegistry>);
     }
     // The chain indexer (ADR-0033): scan Finalized events from the deploy
     // block to the finalized block, check the contract's view and the held
@@ -3043,7 +3044,25 @@ async fn serve_and_check(
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     };
-    let (status, hs, _) = get(Vec::new()).await??;
+    let (status, hs, unpaid_body) = {
+        // THREATS REV1-RV-4: a new metric list is announced in the background,
+        // so the first unpaid request may be told to ask again.
+        let mut tries = 0;
+        loop {
+            let (s, h, b) = get(Vec::new()).await??;
+            let later = s == 503
+                && serde_json::from_slice::<Value>(&b)
+                    .ok()
+                    .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("list_not_announced");
+            if !later || tries >= 60 {
+                break (s, h, b);
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
     if status != 402 {
         return Err(format!("unpaid request answered {status}, want 402").into());
     }
@@ -3054,8 +3073,30 @@ async fn serve_and_check(
     // (ADR-0069 section 5.1), and checks on its own node that a metric read's
     // list is announced and every member registered (section 5.3).
     let accepted = pay_pin.select_for(&pr, &uri)?.clone();
-    if let Some(list) = pay_pin.paid_list(&accepted, &uri) {
-        pay_pin.check_list(&rpc(), &list).await?;
+    let paid_list = pay_pin.paid_list(&accepted, &uri);
+    let spec = &d.spec;
+    let def = MetricDef {
+        source: SOURCE_ID,
+        chain: Some(CHAIN_ID),
+        window: Window::Blocks(d.blocks),
+        recipe_id: spec.recipe.ok_or("recipe")?,
+        runtime_hash: spec.runtime.as_ref().ok_or("runtime")?.hash(),
+        schema_id: spec.schema,
+        params_hash: keccak256(&spec.params),
+        label_set: spec.label_set.as_ref().ok_or("labels")?.hash(),
+        registry_root: spec.registry_root,
+    };
+    if let Some(list) = &paid_list {
+        pay_pin.check_list(&rpc(), list).await?;
+        // THREATS REV1-RV-5: every member computes this metric in the asked
+        // dates, read from the 402's own facts and hashed here.
+        onyx_api::client::check_list_members(
+            &serde_json::from_slice(&unpaid_body)?,
+            list,
+            &def,
+            None,
+            0,
+        )?;
     }
     let mut swapped = pr.clone();
     for r in &mut swapped.accepts {
@@ -3091,27 +3132,20 @@ async fn serve_and_check(
     let settled: SettleResponse =
         decode_header(&header(&hs, PAYMENT_RESPONSE).ok_or("no PAYMENT-RESPONSE")?)?;
     let b: Value = serde_json::from_slice(&body)?;
+    // THREATS REV1-RV-5: the shard that answered is in the list paid for.
+    if let Some(list) = &paid_list {
+        onyx_api::client::answer_in_list(&b, list)?;
+    }
     // The client asks its own node for the root, never the server: the
     // default check (`ClientNode::verify`, M7 loop 3) reads
     // `getFinalizedRoot` at the finalized block and refuses a root that is
     // not final there.
-    let spec = &d.spec;
     let verified = ClientNode::new(rpc(), chain_id, st)
         .verify(
             &b,
             &Expect::Metric {
                 metric: METRIC,
-                def: MetricDef {
-                    source: SOURCE_ID,
-                    chain: Some(CHAIN_ID),
-                    window: Window::Blocks(d.blocks),
-                    recipe_id: spec.recipe.ok_or("recipe")?,
-                    runtime_hash: spec.runtime.as_ref().ok_or("runtime")?.hash(),
-                    schema_id: spec.schema,
-                    params_hash: keccak256(&spec.params),
-                    label_set: spec.label_set.as_ref().ok_or("labels")?.hash(),
-                    registry_root: spec.registry_root,
-                },
+                def: def.clone(),
                 subject: SUBJECT,
                 as_of: None,
                 min_as_of: 0,
@@ -4297,7 +4331,8 @@ async fn receipt_path(
     )?
     .with_forwarders(pin)
     // Round 1 announced this metric's list already: nothing is sent again.
-    .with_list_announcer(settle.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
+    .with_list_announcer(settle.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>)
+    .with_book_registry(settle.clone() as Arc<dyn onyx_api::forwarder::BookRegistry>);
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -4315,7 +4350,25 @@ async fn receipt_path(
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     };
-    let (status, hs, _) = get(Vec::new()).await??;
+    let (status, hs, _) = {
+        // THREATS REV1-RV-4: a new metric list is announced in the background,
+        // so the first unpaid request may be told to ask again.
+        let mut tries = 0;
+        loop {
+            let (s, h, b) = get(Vec::new()).await??;
+            let later = s == 503
+                && serde_json::from_slice::<Value>(&b)
+                    .ok()
+                    .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("list_not_announced");
+            if !later || tries >= 60 {
+                break (s, h, b);
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
     if status != 402 {
         return Err(format!("unpaid request answered {status}, want 402").into());
     }
@@ -4354,6 +4407,8 @@ async fn receipt_path(
         )
         .into());
     }
+    // THREATS REV1-RV-5: the shard that answered is in the list paid for.
+    onyx_api::client::answer_in_list(&serde_json::from_slice(&body)?, &list)?;
     let settled: SettleResponse =
         decode_header(&header(&hs, PAYMENT_RESPONSE).ok_or("no PAYMENT-RESPONSE")?)?;
     server.abort();

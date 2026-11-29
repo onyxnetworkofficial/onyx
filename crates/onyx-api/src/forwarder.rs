@@ -203,6 +203,45 @@ pub fn list_of_extra(extra: &serde_json::Value) -> Option<([u8; 20], Vec<Pair>)>
     list_ok(&list).then_some((revenue, list))
 }
 
+/// How long a server takes a payment for a list it named (THREATS REV1-RV-6):
+/// the 402's `maxTimeoutSeconds` (60) plus the server's 300 s slack on
+/// `validBefore`, with a minute to spare.
+pub const NAMED_LIST_WINDOW: std::time::Duration = std::time::Duration::from_secs(420);
+/// At most this many named lists are kept; past it a new one is not kept
+/// (a payment for it then answers a fresh 402, the old behaviour).
+pub const NAMED_LIST_CAP: usize = 4096;
+
+/// The metric lists a server named in a 402 within [`NAMED_LIST_WINDOW`]
+/// (ADR-0069 section 3, THREATS REV1-RV-6): a payment for one of them is
+/// taken while each member is still a candidate, so a candidate that
+/// finalized after the 402 does not void it.
+#[derive(Default)]
+pub struct NamedLists(pub(crate) std::sync::Mutex<NamedAt>);
+
+/// Each named list and when it was named.
+pub(crate) type NamedAt = std::collections::HashMap<Vec<Pair>, tokio::time::Instant>;
+
+impl NamedLists {
+    /// `list` was named now.
+    pub fn name(&self, list: &[Pair]) {
+        let Ok(mut m) = self.0.lock() else { return };
+        let now = tokio::time::Instant::now();
+        if m.len() >= NAMED_LIST_CAP {
+            m.retain(|_, t| now.duration_since(*t) < NAMED_LIST_WINDOW);
+        }
+        if m.len() < NAMED_LIST_CAP || m.contains_key(list) {
+            m.insert(list.to_vec(), now);
+        }
+    }
+
+    /// `list` was named within the window.
+    pub fn named(&self, list: &[Pair]) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|m| m.get(list).is_some_and(|t| t.elapsed() < NAMED_LIST_WINDOW))
+    }
+}
+
 /// Takes the books and lists whose forwarder a facilitator paid elsewhere
 /// (ADR-0069, `ONYX_PAYMENTS=facilitator`): the payment waits there until a
 /// `sweep` moves it in, which the node's reporter key sends.
@@ -211,22 +250,57 @@ pub trait SweepOwed: Send + Sync {
     fn owe_book(&self, round: u64, shard: [u8; 32]);
     /// The announced list `list` is owed a `sweepList`.
     fn owe_list(&self, list: Vec<Pair>);
+    /// A payment for book `(round, shard)` reached forwarder `to`: the book's
+    /// own, or the forwarder of a list it was a member of (the queue tells
+    /// which from what it announced; THREATS REV1-RV-1).
+    fn owe_paid(&self, to: [u8; 20], round: u64, shard: [u8; 32]);
+}
+
+/// Whether a book is registered in `OnyxRevenueV3` (ADR-0069): only a
+/// registered book can be credited, so a read of an unregistered one is not
+/// sold and a list holds only registered members (THREATS REV1-RV-2,
+/// REV1-RV-3). A positive answer may be remembered; a negative one is read
+/// again.
+pub trait BookRegistry: Send + Sync {
+    /// `books(round, shard).registered`.
+    fn is_registered<'a>(
+        &'a self,
+        round: u64,
+        shard: &'a [u8; 32],
+    ) -> crate::x402::BoxFuture<'a, Result<bool, String>>;
 }
 
 /// Announces a list on chain before a server names its forwarder
-/// (`OnyxRevenueV3.announceList`, ADR-0069 section 3): `Ok` once the list is
-/// announced (already, or by a transaction this call sent and saw mined).
+/// (`OnyxRevenueV3.announceList`, ADR-0069 section 3).
 pub trait ListAnnouncer: Send + Sync {
-    /// Make sure `list` is announced.
+    /// `true` once `list` is announced; `false` while it is being announced
+    /// (an announcement was started in the background, or one is paced: the
+    /// request is answered 503 and asked again; THREATS REV1-RV-4).
     fn ensure_announced<'a>(
         &'a self,
         list: &'a [Pair],
-    ) -> crate::x402::BoxFuture<'a, Result<(), String>>;
+    ) -> crate::x402::BoxFuture<'a, Result<bool, String>>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THREATS REV1-RV-6: a named list is known for the payment window, then forgotten; an
+    /// unnamed one never is.
+    #[tokio::test(start_paused = true)]
+    async fn rev1_a_named_list_is_kept_for_the_payment_window() {
+        let n = NamedLists::default();
+        let a = vec![(1u64, [1u8; 32]), (2, [2; 32])];
+        assert!(!n.named(&a));
+        n.name(&a);
+        assert!(n.named(&a));
+        assert!(!n.named(&a[..1]), "a sub-list was never named");
+        tokio::time::advance(NAMED_LIST_WINDOW - std::time::Duration::from_secs(1)).await;
+        assert!(n.named(&a));
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(!n.named(&a), "past the window");
+    }
 
     fn h20(s: &str) -> [u8; 20] {
         let v = hex::decode(s.trim_start_matches("0x")).expect("hex");

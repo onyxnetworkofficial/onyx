@@ -460,7 +460,8 @@ pub async fn serve(
         if let Some(pin) = f.forwarders() {
             state = state
                 .with_forwarders(pin)
-                .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>);
+                .with_list_announcer(f.clone() as Arc<dyn onyx_api::forwarder::ListAnnouncer>)
+                .with_book_registry(f.clone() as Arc<dyn onyx_api::forwarder::BookRegistry>);
         }
     }
     // A public node can fail a read; the indexer is asked again (as round
@@ -548,7 +549,25 @@ pub async fn serve(
             .map(|(_, v)| v.clone())
     };
     let result: Res<Value> = async {
-        let (status, hs, _) = get("entity:okx", Vec::new()).await??;
+        let (status, hs, _) = {
+        // THREATS REV1-RV-4: a new metric list is announced in the background,
+        // so the first unpaid request may be told to ask again.
+        let mut tries = 0;
+        loop {
+            let (s, h, b) = get("entity:okx", Vec::new()).await??;
+            let later = s == 503
+                && serde_json::from_slice::<Value>(&b)
+                    .ok()
+                    .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("list_not_announced");
+            if !later || tries >= 60 {
+                break (s, h, b);
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
         if status != 402 {
             return Err(format!("unpaid reserve request answered {status}, want 402").into());
         }
@@ -556,6 +575,7 @@ pub async fn serve(
             decode_header(&header(&hs, PAYMENT_REQUIRED).ok_or("no PAYMENT-REQUIRED")?)?;
         // Fork/testnet: the client pins payTo from the deployment manifest
         // (REV-4, code hash checked on its own node) before signing.
+        let mut paid_list = None;
         let accepted = match paid {
             Some(_) => {
                 let m: Value =
@@ -567,6 +587,7 @@ pub async fn serve(
                 let a = pin.select_for(&pr, &url)?.clone();
                 if let Some(list) = pin.paid_list(&a, &url) {
                     pin.check_list(&rpc(), &list).await?;
+                    paid_list = Some(list);
                 }
                 a
             }
@@ -600,6 +621,10 @@ pub async fn serve(
             return Err("the reserve payment did not settle".into());
         }
         let b: Value = serde_json::from_slice(&body)?;
+        // THREATS REV1-RV-5: the shard that answered is in the list paid for.
+        if let Some(list) = &paid_list {
+            onyx_api::client::answer_in_list(&b, list)?;
+        }
         // The default client check: the root read on the client's own node.
         let verified = ClientNode::new(rpc(), chain_id, st)
             .verify(

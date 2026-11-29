@@ -1240,7 +1240,8 @@ fn rev1_revenue_forwarders_need_self_settle() {
     m.insert("ONYX_REPORTER", "off");
     let e = load(&m).expect_err("facilitator without the reporter");
     assert!(e.contains("needs the reporter"), "{e}");
-    // A facilitator with the reporter on: its key sweeps each payment in.
+    // A facilitator with the reporter on: its key sweeps each payment in
+    // (THREATS REV1-RV-1..4 fixed 2026-11-29).
     m.insert("ONYX_REPORTER", "on");
     m.insert(
         "ONYX_OPERATOR_KEY_FILE",
