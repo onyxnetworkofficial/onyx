@@ -804,6 +804,37 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
             hx(&me)
         );
     }
+    // ADR-0069 slice 3d: the forwarder implementation is read from the
+    // revenue contract itself (`OnyxRevenueV3.forwarderImpl`), so a contract
+    // without it refuses the start.
+    let forwarders = match (c.revenue_forwarders, d.revenue) {
+        (false, _) => None,
+        (true, None) => return Err("ONYX_REVENUE_FORWARDERS=on needs a revenue contract".into()),
+        (true, Some(revenue)) => {
+            let implementation = startup_step(
+                "OnyxRevenueV3 forwarder implementation",
+                STARTUP_TRIES,
+                STARTUP_FIRST_WAIT,
+                || async {
+                    read_address(&rpc(&c), revenue, "forwarderImpl()")
+                        .await
+                        .map_err(|e| format!("OnyxRevenueV3: {e}"))
+                },
+            )
+            .await?;
+            if implementation == [0u8; 20] {
+                return Err("OnyxRevenueV3.forwarderImpl() is the zero address".into());
+            }
+            eprintln!(
+                "onyx-node: reads are paid to OnyxRevenueV3 forwarders (implementation {})",
+                hx(&implementation)
+            );
+            Some(onyx_api::forwarder::ForwarderPin {
+                revenue,
+                implementation,
+            })
+        }
+    };
     type Parts = (
         Option<Payments>,
         Option<Arc<SelfSettle<Rpc>>>,
@@ -814,16 +845,19 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         PaymentMode::SelfSettle => {
             let (revenue, usdc) = (d.revenue.ok_or("no revenue")?, d.usdc.ok_or("no usdc")?);
             let k = key.ok_or("self-settle needs the operator key")?;
+            let mut f = SelfSettle::new(
+                sender(k)?,
+                revenue,
+                usdc,
+                network.clone(),
+                shutdown::SELF_SETTLE_DEADLINE,
+            );
+            if let Some(pin) = forwarders {
+                f = f.with_forwarders(pin)?;
+            }
             let f = Arc::new(
-                SelfSettle::new(
-                    sender(k)?,
-                    revenue,
-                    usdc,
-                    network.clone(),
-                    shutdown::SELF_SETTLE_DEADLINE,
-                )
-                .persist(c.state_dir.join("self-settle"))
-                .map_err(|e| format!("state dir (self-settle journals): {e}"))?,
+                f.persist(c.state_dir.join("self-settle"))
+                    .map_err(|e| format!("state dir (self-settle journals): {e}"))?,
             );
             (
                 Some(Payments {
@@ -878,6 +912,14 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         },
     )
     .map_err(|e| e.0)?;
+    if let Some(pin) = forwarders {
+        state = state.with_forwarders(pin);
+        // ADR-0069 section 3: the self-settling node announces metric lists
+        // with its own key before it names them.
+        if let Some(f) = &settle {
+            state = state.with_list_announcer(f.clone());
+        }
+    }
     // ROADMAP S7: the prepaid pass sends with the reporter's own sender (one nonce sequence).
     let prepaid_sender = reporter_parts.clone();
     // Receipts and the reporter that posts them to OnyxRevenue.credit.

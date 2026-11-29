@@ -1240,8 +1240,27 @@ struct Deployed {
     /// starts (ADR-0033).
     settlement_block: u64,
     disputes: [u8; 20],
+    /// The linked `OnyxRound` library, from the broadcast's `libraries`
+    /// (`path:OnyxRound:0x…`); `None` when forge listed none.
+    round_library: Option<[u8; 20]>,
     /// `OnyxRegistry` (ADR-0030), when `--registry-broadcast` was given.
     registry: Option<[u8; 20]>,
+}
+
+/// The address forge linked for library `name`, from a broadcast's
+/// `libraries` entries (`<path>:<Name>:<0x address>`).
+fn linked_library(v: &Value, name: &str) -> Res<Option<[u8; 20]>> {
+    let Some(libs) = v["libraries"].as_array() else {
+        return Ok(None);
+    };
+    for l in libs.iter().filter_map(Value::as_str) {
+        let mut parts = l.rsplitn(3, ':');
+        let (addr, lib) = (parts.next(), parts.next());
+        if lib == Some(name) {
+            return Ok(Some(parse_addr(addr.ok_or("library entry")?)?));
+        }
+    }
+    Ok(None)
 }
 
 fn deployed(path: &Path) -> Res<Deployed> {
@@ -1274,6 +1293,7 @@ fn deployed(path: &Path) -> Res<Deployed> {
         settlement,
         settlement_block,
         disputes: find("OnyxDisputes")?,
+        round_library: linked_library(&v, "OnyxRound")?,
         registry: None,
     })
 }
@@ -2454,6 +2474,7 @@ fn export_node(
     settlement_code: &Hash32,
     registry: Option<([u8; 20], Hash32)>,
     disputes: Option<([u8; 20], Hash32)>,
+    round_library: Option<([u8; 20], Hash32)>,
     beacon: Option<([u8; 20], Hash32)>,
     paid: Option<&Paid>,
 ) -> Res<()> {
@@ -2468,6 +2489,12 @@ fn export_node(
         disputes,
         beacon,
     );
+    // THREATS L2C-2 (Phase H step 2): the round library the dispute game
+    // links, pinned by code like the game.
+    if let Some((lib, code)) = round_library {
+        manifest["roundLibrary"] = json!(ax(&lib));
+        manifest["roundLibraryCodeHash"] = json!(hx(&code));
+    }
     if let Some(p) = paid {
         let m: Value = serde_json::from_str(&std::fs::read_to_string(
             o.deploy_dir(&p.revenue).join("deployment.json"),
@@ -2723,6 +2750,19 @@ async fn serve_and_check(
                 .trim()
                 .trim_start_matches("0x"),
         )?;
+        // L2C-2: the round library's runtime code, when forge listed it.
+        let round_pin = match net.dep.round_library {
+            Some(lib) => Some((
+                lib,
+                keccak256(&hex::decode(
+                    net.chain
+                        .run(&["code".into(), ax(&lib)])?
+                        .trim()
+                        .trim_start_matches("0x"),
+                )?),
+            )),
+            None => None,
+        };
         export_node(
             dir,
             o,
@@ -2735,6 +2775,7 @@ async fn serve_and_check(
             &pin,
             registry,
             Some((net.dep.disputes, keccak256(&dsp_code))),
+            round_pin,
             Some(beacon_pin),
             paid,
         )?;
@@ -5204,6 +5245,10 @@ async fn run(o: &Opts, mut chain: Chain, t0: Instant) -> Res<()> {
                     "revenue": ax(&paid.revenue),
                     "usdc": USDC_BASE_SEPOLIA,
                     "revenueCodeHash": hx(&code),
+                    // REV-12 (Phase H step 2): the reporter this run sets
+                    // with `setReporter`, so a client reads `reporter()`
+                    // and refuses another.
+                    "reporter": ax(&exact_evm::address(&paid.operator_key).ok_or("operator key")?),
                 }))? + "\n",
             )?;
             // The deploy's own cost, from forge's receipts.
@@ -5860,6 +5905,31 @@ mod tests {
     fn parse(a: &str) -> Res<Opts> {
         let v: Vec<String> = a.split_whitespace().map(String::from).collect();
         parse_opts(&v)
+    }
+
+    /// Phase H step 2 (THREATS L2C-2): the run reads the linked `OnyxRound`
+    /// from forge's `libraries` entries; none listed is `None`, a bad address
+    /// is refused.
+    #[test]
+    fn phase_h_step_2_the_round_library_is_read_from_the_broadcast() {
+        let v = json!({"libraries": [
+            "src/Other.sol:Other:0x1111111111111111111111111111111111111111",
+            "src/OnyxRound.sol:OnyxRound:0x2222222222222222222222222222222222222222",
+        ]});
+        assert_eq!(
+            linked_library(&v, "OnyxRound").expect("parse"),
+            Some([0x22; 20])
+        );
+        assert_eq!(linked_library(&json!({}), "OnyxRound").expect("none"), None);
+        assert_eq!(
+            linked_library(&json!({"libraries": []}), "OnyxRound").expect("none"),
+            None
+        );
+        assert!(linked_library(
+            &json!({"libraries": ["src/OnyxRound.sol:OnyxRound:0xzz"]}),
+            "OnyxRound"
+        )
+        .is_err());
     }
 
     /// L16 (THREATS L2R2-F2): when the run deployed `OnyxRegistry`, the

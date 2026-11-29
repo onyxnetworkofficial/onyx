@@ -1221,3 +1221,29 @@ fn limits_per_publisher_are_refused_in_storage_mode() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ADR-0069 slice 3d (THREATS REV-1, REV1-LIST-1): the forwarder switch is off unless set,
+/// takes only on or off, and needs self-settle (a facilitator settling elsewhere would leave
+/// payments unswept); with self-settle it is taken (metric reads pay their announced list,
+/// observation reads the contract itself).
+#[test]
+fn rev1_revenue_forwarders_need_self_settle() {
+    let mut m = base();
+    assert!(!load(&m).expect("config").revenue_forwarders);
+    m.insert("ONYX_REVENUE_FORWARDERS", "on");
+    let e = load(&m).expect_err("payments off");
+    assert!(e.contains("ONYX_PAYMENTS=self-settle"), "{e}");
+    m.insert("ONYX_PAYMENTS", "facilitator");
+    m.insert("ONYX_REPORTER", "off");
+    assert!(load(&m).is_err(), "facilitator mode");
+    m.insert("ONYX_PAYMENTS", "self-settle");
+    m.insert(
+        "ONYX_OPERATOR_KEY_FILE",
+        "/run/credentials/onyx/operator-key",
+    );
+    assert!(load(&m).expect("config").revenue_forwarders);
+    m.insert("ONYX_REVENUE_FORWARDERS", "off");
+    assert!(!load(&m).expect("config").revenue_forwarders);
+    m.insert("ONYX_REVENUE_FORWARDERS", "yes");
+    assert!(load(&m).is_err());
+}

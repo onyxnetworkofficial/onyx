@@ -676,6 +676,21 @@ pub async fn check_offer<T: JsonRpc + ?Sized>(
     max_amount: u128,
     rpc: &T,
 ) -> OfferOutcome {
+    check_offer_for(offer, manifest, None, max_amount, rpc).await
+}
+
+/// [`check_offer`] for the read at `url`, the URL the caller asked (never the
+/// offer's own `resource.url`). A deployment whose manifest has
+/// `revenueForwarders` pays each read to its shard's forwarder (ADR-0069), so
+/// its offers are checked only with the URL (`VerifiedPin::select_for`);
+/// without it they are undecided.
+pub async fn check_offer_for<T: JsonRpc + ?Sized>(
+    offer: &Value,
+    manifest: &Value,
+    url: Option<&str>,
+    max_amount: u128,
+    rpc: &T,
+) -> OfferOutcome {
     let pr: PaymentRequired = match serde_json::from_value(offer.clone()) {
         Ok(p) => p,
         Err(e) => return OfferOutcome::Refused("malformed_offer", e.to_string()),
@@ -692,10 +707,37 @@ pub async fn check_offer<T: JsonRpc + ?Sized>(
         Err(PinError::Rpc(e)) => return OfferOutcome::Undecided("chain_unavailable", e),
         Err(e) => return OfferOutcome::Undecided("node_config", e.to_string()),
     };
-    let req = match verified.select(&pr) {
+    let chosen = match url {
+        Some(u) => verified.select_for(&pr, u),
+        None if verified.pin().forwarders => {
+            return OfferOutcome::Undecided(
+                "needs_url",
+                "this deployment pays each read to its shard's forwarder: pass the URL you asked (--url)".into(),
+            )
+        }
+        None => verified.select(&pr),
+    };
+    let req = match chosen {
         Ok(r) => r,
         Err(e) => return OfferOutcome::Refused("not_pinned", e.to_string()),
     };
+    // ADR-0069 section 5.3: a forwarder payment's book must be registered
+    // (so final) on the caller's own node before anything is signed.
+    if let Some((round, shard)) = url.and_then(|u| verified.paid_book(req, u)) {
+        match verified.check_book(rpc, round, &shard).await {
+            Ok(()) => {}
+            Err(PinError::Rpc(e)) => return OfferOutcome::Undecided("chain_unavailable", e),
+            Err(e) => return OfferOutcome::Refused("book_not_registered", e.to_string()),
+        }
+    }
+    // A metric read: its list announced and every member registered.
+    if let Some(list) = url.and_then(|u| verified.paid_list(req, u)) {
+        match verified.check_list(rpc, &list).await {
+            Ok(()) => {}
+            Err(PinError::Rpc(e)) => return OfferOutcome::Undecided("chain_unavailable", e),
+            Err(e) => return OfferOutcome::Refused("list_not_announced", e.to_string()),
+        }
+    }
     match req.amount.parse::<u128>() {
         Ok(a) if a <= max_amount => OfferOutcome::Payable(req.clone()),
         Ok(a) => OfferOutcome::Refused(

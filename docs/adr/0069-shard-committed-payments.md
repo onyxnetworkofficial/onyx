@@ -221,8 +221,48 @@ reporter `settle` is about 115,000 to 125,000); a list sweep of 16 shards 1,002,
 `OnyxRevenueV3` (`test_REV1_TheRegistryFixesTheLabelPayeeOnce`). Slice 3a (2026-11-29):
 `onyx_api::forwarder` derives both addresses in Rust, byte for byte as the contract (the same four
 addresses pinned on both sides: `rev1_rust_derives_the_contracts_addresses`,
-`test_REV1_RustDerivesTheSameAddresses`), and checks the list rule. Not built yet: the server's per-shard `payTo` with its `extra`,
-the client's check, the arrival proof on forwarders, and the facilitator check below.
+`test_REV1_RustDerivesTheSameAddresses`), and checks the list rule. Slice 3b (2026-11-29): with
+`ApiState::with_forwarders` the 402 answer of a proof, an export or a settlement read names that
+shard's forwarder as `payTo` and puts `onyx: {revenue, round, shard}` in `extra`, the token's own
+fields kept (`rev1_a_read_names_its_shards_forwarder_as_pay_to`); no node setting turns it on until
+the server settles to forwarders. Slice 3c (2026-11-29): `SelfSettle::with_forwarders` takes
+only a payment to the forwarder of the served book, whose `extra.onyx` names that book and this
+revenue contract; it submits it through `settleTo`, looks for its arrival at that forwarder, and
+for an authorization a third party used first queues no receipt (V3 has no `credit`) but marks
+the book as owed a sweep (`rev1_a_pinned_self_settle_pays_the_shards_forwarder`,
+`rev1_a_pinned_self_settle_refuses_any_other_pay_to`,
+`rev1_a_used_authorization_at_the_forwarder_is_owed_a_sweep`, `rev1_settle_to_calldata_matches_cast`).
+Slice 3d (2026-11-29): `ONYX_REVENUE_FORWARDERS=on` (default off, only with
+`ONYX_PAYMENTS=self-settle`) reads `forwarderImpl()` from the revenue contract at start, so a
+contract without it refuses the start, and gives the pin to both the server and the self-settle
+facilitator; each reporter post sends `sweepMany` for the books owed a sweep, 64 per call, and
+keeps a book owed when nothing was sent. The node refuses `on` for now (THREATS REV1-LIST-1):
+metric reads name no book yet, so the pinned check would refuse their payments; an observation
+read pays the revenue contract itself through the token, its fact never named before payment
+(`rev1_a_pinned_observation_read_pays_the_contract_through_the_token`)
+(`rev1_revenue_forwarders_need_self_settle`,
+`rev1_owed_books_are_swept_once_and_kept_when_nothing_was_sent`, `rev1_sweep_many_calldata_matches_cast`).
+Slice 4 (2026-11-29): a manifest's `revenueForwarders` makes `PayToPin::check_code` read
+`forwarderImpl()` on the client's own node, and `VerifiedPin::select_for(pr, url)` takes only the
+`payTo` derived from the URL the client built (section 5.1;
+`rev1_the_client_derives_pay_to_from_the_url_it_built`); `onyx-check --offer` takes `--url` and
+without it calls such an offer undecided (`rev1_a_forwarder_offer_needs_the_asked_url`). Section 5.3
+for one book: `VerifiedPin::check_book` reads `books(round, shard)` on the client's own node and
+refuses a book that is not registered (so not final); `onyx-check` runs it before it calls an
+offer payable (`rev1_the_client_checks_the_book_is_registered_before_signing`). Metric list (2026-11-29, server side): with forwarders a metric read's 402 names the forwarder of
+its candidate list (the final, cleared candidates at the quoted price, sorted) with the list in
+`extra.onyx.list`; the list is announced on chain first (`ListAnnouncer`; the self-settling node
+sends `announceList` once per list, after reading `announced`), else 503 `list_not_announced` and
+no charge; only members may answer. The self-settle facilitator pays `settleToList` when the
+served book is a member, keeps the list with a pending settle and owes a `sweepList`
+(`rev1_a_metric_read_names_its_announced_lists_forwarder`, `rev1_a_pinned_list_payment_settles_to_the_list`,
+`rev1_the_server_announces_a_list_once`, `rev1_settle_to_list_calldata_matches_cast`). The client
+takes only the forwarder of the list in `extra.onyx.list` and checks before signing that the list is
+announced and every member registered (`VerifiedPin::check_list`, also in `onyx-check`;
+`rev1_the_client_takes_and_checks_a_metric_list`); each member's recipe and `as_of` stay the
+caller's metric rules. With that the node takes `ONYX_REVENUE_FORWARDERS=on` (with self-settle).
+Not built yet: a facilitator-mode sweep,
+the deploy of `OnyxRevenueV3` with the new registry, and the facilitator check below.
 
 ## Before any code
 

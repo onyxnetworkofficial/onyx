@@ -38,7 +38,10 @@ and `roots`.
    `onyx-check --offer` checks the offer with the existing pin (`PayToPin`, REV-4): one option
    must pay the `OnyxRevenue` of the deployment manifest the agent trusts, in its token, on a
    testnet, within the agent's limit, and the agent's node must hold that contract's code.
-   Without a manifest the result says not to pay. The agent then calls again with
+   Without a manifest the result says not to pay. A manifest with `revenueForwarders`
+   (ADR-0069) pays each read to its shard's forwarder, so the agent also passes the URL it asked
+   (`--url`): the option must pay the forwarder derived from that URL, and without it the result
+   is undecided (`needs_url`). The agent then calls again with
    `PAYMENT-SIGNATURE` or a prepaid `ONYX-PREPAID-VOUCHER` (ADR-0046).
 6. **Checked as sent.** Row answers are kept by the MCP server under an `answerId` (the last 32),
    so `onyx_check_answer` checks exactly what the server sent, not a copy the agent retyped; a

@@ -111,6 +111,13 @@ pub(super) fn replay(c: cache::CachedResponse) -> Box<Response> {
 pub(super) struct Offer<'a> {
     pub(super) description: &'a str,
     pub(super) limits: Option<Value>,
+    /// The (round, shard) the URL names, when it names one: with
+    /// `ApiState::forwarders` set, its forwarder is the `payTo` (ADR-0069).
+    pub(super) book: Option<(u64, Hash32)>,
+    /// The candidate shards a metric read is answered from (ADR-0069
+    /// section 3): with `ApiState::forwarders`, the list's forwarder is the
+    /// `payTo`.
+    pub(super) list: Option<Vec<crate::forwarder::Pair>>,
 }
 
 impl<'a> Offer<'a> {
@@ -118,7 +125,21 @@ impl<'a> Offer<'a> {
         Offer {
             description,
             limits: None,
+            book: None,
+            list: None,
         }
+    }
+
+    /// The read is answered from one shard of `list` (a metric read).
+    pub(super) fn for_list(mut self, list: Vec<crate::forwarder::Pair>) -> Self {
+        self.list = Some(list);
+        self
+    }
+
+    /// The read's URL names shard `shard` of round `round`.
+    pub(super) fn for_shard(mut self, round: u64, shard: Hash32) -> Self {
+        self.book = Some((round, shard));
+        self
     }
 }
 
@@ -140,6 +161,8 @@ pub(super) async fn authorize(
     let Offer {
         description,
         limits,
+        book,
+        list,
     } = offer;
     if state.payments.is_none() || price == 0 {
         return Ok(Gate::Free);
@@ -188,7 +211,18 @@ pub(super) async fn authorize(
             key,
         });
     }
-    let requirements = pay.terms.requirements(price);
+    let mut requirements = pay.terms.requirements(price);
+    // ADR-0069 slice 3b: the payment goes to the shard's own address.
+    if let (Some(fw), Some((round, shard))) = (state.forwarders.as_ref(), book) {
+        requirements.pay_to = fw.pay_to(round, &shard.0);
+        requirements.extra = Some(fw.extra(requirements.extra.take(), round, &shard.0));
+    } else if let (Some(fw), Some(list)) = (state.forwarders.as_ref(), list.as_ref()) {
+        let pay_to = fw
+            .list_pay_to(list)
+            .ok_or_else(|| -> Box<Response> { internal("candidate list").into() })?;
+        requirements.pay_to = pay_to;
+        requirements.extra = Some(fw.list_extra(requirements.extra.take(), list));
+    }
     let challenge = |error: &str| -> Box<Response> {
         let pr = PaymentRequired {
             x402_version: x402::X402_VERSION,

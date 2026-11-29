@@ -4888,3 +4888,122 @@ mod paid_observe;
 /// The estimate layer (ADR-0050, docs/spec/estimates.md): estimates are served
 /// apart, with method and error, and never through a checked route.
 mod estimates;
+
+/// ADR-0069 slice 3b (THREATS REV-1): with `OnyxRevenueV3` pinned, a read whose URL names its
+/// shard is paid to that shard's own forwarder, and `extra` carries the revenue contract, the
+/// round and the shard so a client can derive the address itself; without the pin nothing
+/// changes; a paid request against that challenge still goes through.
+#[tokio::test(start_paused = true)]
+async fn rev1_a_read_names_its_shards_forwarder_as_pay_to() {
+    let plain = fixture(true, mock());
+    let uri = format!("/v1/proofs/1/{}/1", plain.shard);
+    let (s, h, _) = get(&plain, &uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let pr: PaymentRequired =
+        decode_header(h[x402::PAYMENT_REQUIRED].to_str().expect("ascii")).expect("challenge");
+    let old_pay_to = pr.accepts[0].pay_to.clone();
+    assert!(pr.accepts[0]
+        .extra
+        .as_ref()
+        .is_none_or(|e| e.get("onyx").is_none()));
+
+    let pin = crate::forwarder::ForwarderPin {
+        revenue: [0x1d; 20],
+        implementation: [0x45; 20],
+    };
+    let mut f = fixture(true, mock());
+    f.state = Arc::new(
+        Arc::try_unwrap(f.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin),
+    );
+    let uri = format!("/v1/proofs/1/{}/1", f.shard);
+    let (s, h, _) = get(&f, &uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let pr: PaymentRequired =
+        decode_header(h[x402::PAYMENT_REQUIRED].to_str().expect("ascii")).expect("challenge");
+    let want = format!(
+        "0x{}",
+        hex::encode(crate::forwarder::forwarder_of(
+            &pin.revenue,
+            &pin.implementation,
+            1,
+            &f.shard.0
+        ))
+    );
+    assert_eq!(pr.accepts[0].pay_to, want);
+    assert_ne!(pr.accepts[0].pay_to, old_pay_to);
+    let onyx = &pr.accepts[0].extra.as_ref().expect("extra")["onyx"];
+    assert_eq!(onyx["round"], "1");
+    assert_eq!(onyx["shard"], format!("0x{}", hex::encode(f.shard.0)));
+    assert_eq!(onyx["revenue"], format!("0x{}", hex::encode(pin.revenue)));
+    assert!(
+        pr.accepts[0]
+            .extra
+            .as_ref()
+            .expect("extra")
+            .get("name")
+            .is_some(),
+        "the token's EIP-712 fields are kept"
+    );
+    let sig = pay(&h, "payer a", 1);
+    let (s, _, b) = get(&f, &uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// ADR-0069 section 3 (THREATS REV1-LIST-1): with forwarders, a metric read's 402 names the
+/// forwarder of its candidate list, with the list in `extra.onyx`, and the list is announced
+/// before it is named; with no announcer the read answers 503 and nothing is charged; a paid
+/// request against that challenge goes through.
+#[tokio::test(start_paused = true)]
+async fn rev1_a_metric_read_names_its_announced_lists_forwarder() {
+    struct Ann(std::sync::Mutex<Vec<Vec<crate::forwarder::Pair>>>);
+    impl crate::forwarder::ListAnnouncer for Ann {
+        fn ensure_announced<'a>(
+            &'a self,
+            list: &'a [crate::forwarder::Pair],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.0.lock().expect("lock").push(list.to_vec());
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let pin = crate::forwarder::ForwarderPin {
+        revenue: [0x1d; 20],
+        implementation: [0x45; 20],
+    };
+    let uri = "/v1/metrics/test.flow?subject=entity:a";
+    let mut f = fixture(true, mock());
+    f.state = Arc::new(
+        Arc::try_unwrap(f.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin),
+    );
+    let (s, _, b) = get(&f, uri, &[]).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(code(&b), Some("list_not_announced"));
+
+    let ann = Arc::new(Ann(std::sync::Mutex::new(Vec::new())));
+    let mut g = fixture(true, mock());
+    g.state = Arc::new(
+        Arc::try_unwrap(g.state)
+            .ok()
+            .expect("sole owner")
+            .with_forwarders(pin)
+            .with_list_announcer(ann.clone()),
+    );
+    let (s, h, _) = get(&g, uri, &[]).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+    let pr: PaymentRequired =
+        decode_header(h[x402::PAYMENT_REQUIRED].to_str().expect("ascii")).expect("challenge");
+    let (rev, list) = crate::forwarder::list_of_extra(pr.accepts[0].extra.as_ref().expect("extra"))
+        .expect("a list");
+    assert_eq!(rev, pin.revenue);
+    assert!(list.contains(&(1, g.shard.0)), "{list:?}");
+    assert_eq!(Some(pr.accepts[0].pay_to.clone()), pin.list_pay_to(&list));
+    assert_eq!(ann.0.lock().expect("lock").clone(), vec![list.clone()]);
+    let sig = pay(&h, "payer a", 1);
+    let (s, _, b) = get(&g, uri, &[(x402::PAYMENT_SIGNATURE, sig)]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}

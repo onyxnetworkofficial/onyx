@@ -363,6 +363,12 @@ leaves 5 GiB to grant.
   `reporter()` on chain is that address (THREATS REV-12), and returns a `VerifiedPin`), then
   `verified.select(&required)` instead of taking the first offered requirement; any other
   `payTo` is refused. Only a checked pin can select (REV-L3-F9).
+- Per-shard forwarders (ADR-0069, `OnyxRevenueV3`): a manifest with `"revenueForwarders": true`
+  makes `check_code` also read `forwarderImpl()` (bound by the code hash). Clients then call
+  `verified.select_for(&required, url)` with the URL they built themselves: a proof or export
+  read must pay `forwarderOf(round, shard)` of that URL, a settlement read the forwarder of the
+  book in `extra.onyx`, and any other read the contract itself. `select` alone refuses every
+  forwarder, so a client that does not pass the URL fails closed.
 - Receipts: each settled payment adds one to `ApiState.receipts` (`/v1/health`
   `receiptsPending`). The operator takes up to 64 (`receipts.peek(64)`, `Receipt::to_json`),
   makes sure each shard is registered (`OnyxRevenue.register(round, shard, fields)`, anyone may

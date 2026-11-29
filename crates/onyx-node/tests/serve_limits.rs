@@ -385,9 +385,12 @@ async fn a_reader_that_stops_reading_is_closed_after_the_write_stall_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reader_that_keeps_reading_gets_the_whole_answer() {
     let mut l = limits(10_000, 8, 8);
-    // Pauses of 40% of it, the whole read over four times it: a timer that
-    // did not start again on progress would cut this reader.
-    l.write_stall_timeout = Duration::from_millis(500);
+    // Pauses of 20% of it, the whole read twice it: a timer that did not
+    // start again on progress would cut this reader. The 1.2 s left in each
+    // pause keeps a loaded machine's scheduling delays from cutting it (a
+    // gate at load 53 on 10 cores failed with 500 ms and 200 ms pauses,
+    // 2026-11-29).
+    l.write_stall_timeout = Duration::from_millis(1_500);
     let (addr, stop, _h, _) = start(l).await;
     let mut s = ask_big(addr).await;
     let started = std::time::Instant::now();
@@ -396,11 +399,11 @@ async fn a_reader_that_keeps_reading_gets_the_whole_answer() {
         // 2 MiB: more than a third of the server's largest send buffer
         // (4 MiB), so each read wakes its writer.
         total += read_some(&mut s, 2 << 20).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     assert!(
-        started.elapsed() >= Duration::from_millis(2_000),
-        "the reads took four times the timeout"
+        started.elapsed() >= Duration::from_millis(3_000),
+        "the reads took twice the timeout"
     );
     total += read_some(&mut s, usize::MAX).await;
     assert!(

@@ -101,7 +101,8 @@ fn quantity(v: &Value, what: &str) -> Result<u64, String> {
 pub struct Payment {
     /// The ERC-20 (EIP-3009) token.
     pub token: [u8; 20],
-    /// The recipient that must have received it (`OnyxRevenue`).
+    /// The recipient that must have received it (`OnyxRevenue`, or with
+    /// ADR-0069 forwarders the book's forwarder).
     pub revenue: [u8; 20],
     /// EIP-3009 `from`.
     pub from: [u8; 20],

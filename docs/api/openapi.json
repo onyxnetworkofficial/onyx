@@ -7315,6 +7315,10 @@
       "status": 402,
       "description": "No round settled this level-2 subject yet; `observe` offers one for a prepaid hold (price, deadline, that the value becomes public, the refund rule)."
     },
+    "list_not_announced": {
+      "status": 503,
+      "description": "A metric read whose candidate list is not announced on chain yet (ADR-0069 section 3); nothing was charged, retry after `Retry-After`."
+    },
     "overloaded": {
       "status": 503,
       "description": "Too many requests in flight; retry in 1 s."

@@ -105,6 +105,115 @@ pub fn list_forwarder_of(
     list_ok(list).then(|| create2(revenue, &list_salt(list), &clone_code(implementation)))
 }
 
+/// The revenue contract whose forwarders a server names as `payTo`
+/// (ADR-0069 slice 3b): `OnyxRevenueV3` and its `forwarderImpl()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwarderPin {
+    /// The revenue contract (the CREATE2 deployer).
+    pub revenue: [u8; 20],
+    /// Its forwarder implementation.
+    pub implementation: [u8; 20],
+}
+
+impl ForwarderPin {
+    /// The `payTo` of a read of shard `shard` of round `round`.
+    pub fn pay_to(&self, round: u64, shard: &[u8; 32]) -> String {
+        format!(
+            "0x{}",
+            hex::encode(forwarder_of(
+                &self.revenue,
+                &self.implementation,
+                round,
+                shard
+            ))
+        )
+    }
+
+    /// The 402 answer's `extra` for that read: the token's own fields kept,
+    /// and `onyx: {revenue, round, shard}`, so any client holding the URL can
+    /// derive `payTo` and check it (ADR-0069 section 5.2).
+    pub fn extra(
+        &self,
+        base: Option<serde_json::Value>,
+        round: u64,
+        shard: &[u8; 32],
+    ) -> serde_json::Value {
+        let mut v = match base {
+            Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m),
+            _ => serde_json::json!({}),
+        };
+        v["onyx"] = serde_json::json!({
+            "revenue": format!("0x{}", hex::encode(self.revenue)),
+            "round": round.to_string(),
+            "shard": format!("0x{}", hex::encode(shard)),
+        });
+        v
+    }
+}
+
+/// One member of an announced list: (round, shard).
+pub type Pair = (u64, [u8; 32]);
+
+impl ForwarderPin {
+    /// The `payTo` of a metric read answered from one of `list` (ADR-0069
+    /// section 3); `None` for a list the contract refuses.
+    pub fn list_pay_to(&self, list: &[Pair]) -> Option<String> {
+        list_forwarder_of(&self.revenue, &self.implementation, list)
+            .map(|a| format!("0x{}", hex::encode(a)))
+    }
+
+    /// The 402 answer's `extra` for a list read: the token's own fields kept,
+    /// and `onyx: {revenue, list: [{round, shard}, ...]}` (round as a decimal
+    /// string, shard as 0x hex), read back by [`list_of_extra`].
+    pub fn list_extra(&self, base: Option<serde_json::Value>, list: &[Pair]) -> serde_json::Value {
+        let mut v = match base {
+            Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m),
+            _ => serde_json::json!({}),
+        };
+        let members: Vec<serde_json::Value> = list
+            .iter()
+            .map(|(r, s)| serde_json::json!({"round": r.to_string(), "shard": format!("0x{}", hex::encode(s))}))
+            .collect();
+        v["onyx"] = serde_json::json!({
+            "revenue": format!("0x{}", hex::encode(self.revenue)),
+            "list": members,
+        });
+        v
+    }
+}
+
+/// The revenue contract and the list an `extra.onyx` names (written by
+/// [`ForwarderPin::list_extra`]); `None` unless it is a list the contract
+/// takes ([`list_ok`]).
+pub fn list_of_extra(extra: &serde_json::Value) -> Option<([u8; 20], Vec<Pair>)> {
+    let o = extra.get("onyx")?;
+    let revenue: [u8; 20] = hex::decode(o.get("revenue")?.as_str()?.strip_prefix("0x")?)
+        .ok()?
+        .try_into()
+        .ok()?;
+    let mut list = Vec::new();
+    for m in o.get("list")?.as_array()? {
+        let round = m.get("round")?.as_str()?.parse::<u64>().ok()?;
+        let shard: [u8; 32] = hex::decode(m.get("shard")?.as_str()?.strip_prefix("0x")?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        list.push((round, shard));
+    }
+    list_ok(&list).then_some((revenue, list))
+}
+
+/// Announces a list on chain before a server names its forwarder
+/// (`OnyxRevenueV3.announceList`, ADR-0069 section 3): `Ok` once the list is
+/// announced (already, or by a transaction this call sent and saw mined).
+pub trait ListAnnouncer: Send + Sync {
+    /// Make sure `list` is announced.
+    fn ensure_announced<'a>(
+        &'a self,
+        list: &'a [Pair],
+    ) -> crate::x402::BoxFuture<'a, Result<(), String>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +267,25 @@ mod tests {
             list_forwarder_of(&revenue, &implementation, &list),
             Some(h20(VECTOR_LIST_7_123))
         );
+    }
+
+    /// The list's `extra` reads back as written; a list the contract refuses
+    /// (unsorted, empty) does not.
+    #[test]
+    fn rev1_a_list_extra_reads_back() {
+        let pin = ForwarderPin {
+            revenue: [0x1d; 20],
+            implementation: [0x45; 20],
+        };
+        let list = vec![(6, shard(3)), (7, shard(1))];
+        let e = pin.list_extra(Some(serde_json::json!({"name": "USDC"})), &list);
+        assert_eq!(e["name"], "USDC");
+        assert_eq!(list_of_extra(&e), Some(([0x1d; 20], list.clone())));
+        assert!(pin.list_pay_to(&list).is_some());
+        let backwards = pin.list_extra(None, &[(7, shard(1)), (6, shard(3))]);
+        assert_eq!(list_of_extra(&backwards), None);
+        assert_eq!(list_of_extra(&pin.list_extra(None, &[])), None);
+        assert!(pin.list_pay_to(&[]).is_none());
     }
 
     const VECTOR_REVENUE: &str = "0x1d1499e622d69689cdf9004d05ec547d650ff211";

@@ -446,6 +446,15 @@ pub struct ApiState {
     pub cas: Arc<dyn Cas + Send + Sync>,
     /// x402 payments, or free.
     pub payments: Option<Payments>,
+    /// `OnyxRevenueV3`, whose per-shard forwarder a read that names its
+    /// shard is paid to (ADR-0069 slice 3b); `None`: `payments`' own
+    /// `payTo`. Set with [`ApiState::with_forwarders`]; no node setting turns
+    /// it on until the server settles to forwarders (slice 3c).
+    pub forwarders: Option<forwarder::ForwarderPin>,
+    /// Announces a metric read's candidate list before its forwarder is named
+    /// (ADR-0069 section 3); with `forwarders` and none, metric reads answer
+    /// 503. Set with [`ApiState::with_list_announcer`].
+    pub announcer: Option<Arc<dyn forwarder::ListAnnouncer>>,
     /// Unix-seconds clock.
     pub clock: Clock,
     /// Public base URL, used in the x402 `resource.url` (no trailing slash).
@@ -560,6 +569,8 @@ impl ApiState {
             unknown_settles: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             gates: gate::Gates::default(),
             settle_check: None,
+            forwarders: None,
+            announcer: None,
             prepaid: None,
             observe: None,
             storage: None,
@@ -643,6 +654,20 @@ impl ApiState {
     /// Honour contributor proofs under `policy` (ADR-0025 item 3).
     pub fn with_contributors(mut self, policy: contrib::ContributorPolicy) -> Self {
         self.contributors = Some(policy);
+        self
+    }
+
+    /// Name `pin`'s per-shard forwarder as the `payTo` of every read whose URL
+    /// names its shard (ADR-0069 slice 3b).
+    pub fn with_forwarders(mut self, pin: forwarder::ForwarderPin) -> Self {
+        self.forwarders = Some(pin);
+        self
+    }
+
+    /// Announce metric candidate lists with `a` before naming their forwarder
+    /// (ADR-0069 section 3).
+    pub fn with_list_announcer(mut self, a: Arc<dyn forwarder::ListAnnouncer>) -> Self {
+        self.announcer = Some(a);
         self
     }
 
@@ -2193,7 +2218,7 @@ async fn proof_reply(
         headers,
         &client.0,
         &resource_url(state, &target_url),
-        Offer::of("One Onyx row with its Merkle proof"),
+        Offer::of("One Onyx row with its Merkle proof").for_shard(round, shard),
         price,
         Pass::Row,
     )
@@ -2423,16 +2448,48 @@ async fn metric_reply(
         let body = metric_body(&metric, &q.subject, &meta, &root, &l, i, state, serving)?;
         return Ok(respond(body, &etag, false, false, None));
     }
+    // ADR-0069 section 3: with forwarders the read is paid to the list of
+    // the candidates that are final, cleared and at the quoted price, sorted
+    // and announced on chain before it is named; only they may answer.
+    let mut offer = Offer::of("One Onyx metric row with its Merkle proof");
+    let mut members: Option<Vec<ShardMeta>> = None;
+    if state.forwarders.is_some() {
+        let mut list = Vec::new();
+        let mut held = Vec::new();
+        for meta in priced {
+            let Ok(r) = root_of(state, client, meta.round, &meta.shard).await else {
+                continue;
+            };
+            if gate_check(state, meta, &r).is_err()
+                || charge(state, meta, &r, 1).ok() != Some(price)
+            {
+                continue;
+            }
+            list.push((meta.round, meta.shard.0));
+            held.push(meta.clone());
+        }
+        list.sort();
+        list.dedup();
+        let Some(announcer) = state.announcer.as_ref() else {
+            return Err(list_unavailable("this server names no list forwarder").into());
+        };
+        if let Err(e) = announcer.ensure_announced(&list).await {
+            return Err(list_unavailable(&e).into());
+        }
+        offer = offer.for_list(list);
+        members = Some(held);
+    }
     let gate = authorize(
         state,
         headers,
         &client.0,
         &resource_url(state, &target_url),
-        Offer::of("One Onyx metric row with its Merkle proof"),
+        offer,
         price,
         Pass::Row,
     )
     .await?;
+    let priced: &[ShardMeta] = members.as_deref().unwrap_or(priced);
     let Some((meta, root, l, i, serving)) =
         find_metric_row(state, client, priced, &q.subject, price).await?
     else {
@@ -2441,6 +2498,17 @@ async fn metric_reply(
     let etag = format!("\"{}:{i}\"", root.root);
     let body = metric_body(&metric, &q.subject, &meta, &root, &l, i, state, serving)?;
     Ok(finish(state, gate, (meta.round, meta.shard), body, etag, false).await)
+}
+
+/// 503 for a metric read whose candidate list could not be announced
+/// (ADR-0069 section 3): nothing was charged; ask again shortly.
+fn list_unavailable(why: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "list_not_announced",
+        format!("the candidate list of this read is not announced yet ({why}); retry shortly"),
+    )
+    .with_header("retry-after", "10".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2564,7 +2632,7 @@ async fn export_reply(
         headers,
         &client.0,
         &resource_url(state, &target_url),
-        Offer::of("All rows of an Onyx shard"),
+        Offer::of("All rows of an Onyx shard").for_shard(round, shard),
         price,
         Pass::Never,
     )
@@ -2701,7 +2769,7 @@ async fn settlement_reply(
         headers,
         &client.0,
         &resource_url(state, &target_url),
-        Offer::of("Settlement value with its Merkle proof"),
+        Offer::of("Settlement value with its Merkle proof").for_shard(m.round, m.shard),
         price,
         Pass::Row,
     )
@@ -2937,6 +3005,8 @@ async fn observation_reply(
             description: "One Onyx level-2 value with its round transcript",
             // ROADMAP B4: the buyer sees the known limits before paying.
             limits: Some(observations::limits_json(false)),
+            book: None,
+            list: None,
         },
         price,
         Pass::Row,

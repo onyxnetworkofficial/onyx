@@ -5,7 +5,9 @@
 
 use onyx_api::roots::JsonRpc;
 use onyx_api::x402::BoxFuture;
-use onyx_check::{check_offer, check_on, check_unchecked, parse_asked, Asked, Outcome};
+use onyx_check::{
+    check_offer, check_offer_for, check_on, check_unchecked, parse_asked, Asked, Outcome,
+};
 use serde_json::{json, Value};
 use std::process::Command;
 
@@ -1231,4 +1233,55 @@ fn successor_options_are_parsed_and_an_old_nodes_404_is_exit_3() {
     for p in [old, bad.to_str().unwrap()] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// A V3 node: the pinned code, and `forwarderImpl()` answering 0x45..45.
+struct V3Node;
+
+impl JsonRpc for V3Node {
+    fn call<'a>(&'a self, method: &'a str, p: Value) -> BoxFuture<'a, Result<Value, String>> {
+        let books = format!(
+            "0x{}",
+            hex::encode(&onyx_core::keccak256(b"books(uint64,bytes32)").0[..4])
+        );
+        let data = p[0]["data"].as_str().unwrap_or_default().to_string();
+        let r = match method {
+            "eth_chainId" => Ok(json!(format!("0x{CHAIN:x}"))),
+            "eth_getCode" => Ok(json!(format!("0x{}", hex::encode(CODE)))),
+            // `books(round, shard)`: registered, then seven zero words.
+            "eth_call" if data.starts_with(&books) => {
+                Ok(json!(format!("0x{:064x}{}", 1, "00".repeat(32 * 7))))
+            }
+            "eth_call" => Ok(json!(format!("0x{}{}", "00".repeat(12), "45".repeat(20)))),
+            m => Err(m.to_string()),
+        };
+        Box::pin(async move { r })
+    }
+}
+
+/// ADR-0069 slice 4 (THREATS REV-1): with `revenueForwarders` an offer is checked only with
+/// the URL the caller asked: without it the answer is undecided (`needs_url`); with it the
+/// shard's forwarder is payable and the contract itself is refused.
+#[test]
+fn rev1_a_forwarder_offer_needs_the_asked_url() {
+    let mut m = manifest(CHAIN);
+    m["revenueForwarders"] = json!(true);
+    let shard = [0x0b; 32];
+    let revenue: [u8; 20] = hex::decode(&REVENUE[2..]).unwrap().try_into().unwrap();
+    let fw = onyx_api::forwarder::forwarder_of(&revenue, &[0x45; 20], 3, &shard);
+    let fw_hex = format!("0x{}", hex::encode(fw));
+    let url = format!("https://api.example/v1/proofs/3/0x{}/0", hex::encode(shard));
+    let run = |o: &Value, url: Option<&str>| {
+        let o = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(check_offer_for(o, &m, url, 10_000, &V3Node));
+        o.report()
+    };
+    let r = run(&offer(&fw_hex, "eip155:84532", "2500"), None);
+    assert_eq!(r["code"], "needs_url", "{r}");
+    let r = run(&offer(&fw_hex, "eip155:84532", "2500"), Some(&url));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = run(&offer(REVENUE, "eip155:84532", "2500"), Some(&url));
+    assert_eq!(r["code"], "not_pinned", "{r}");
 }

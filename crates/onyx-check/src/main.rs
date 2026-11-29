@@ -27,7 +27,7 @@
 use onyx_api::roots::HttpJsonRpc;
 use onyx_api::x402::{check_facilitator_url, HyperPost};
 use onyx_check::{
-    address, check_bulk, check_offer, check_on_bound, check_unchecked, parse_asked, Bind, Node,
+    address, check_bulk, check_offer_for, check_on_bound, check_unchecked, parse_asked, Bind, Node,
     UsageError, MAX_ANSWER_BYTES,
 };
 use serde_json::{json, Value};
@@ -38,7 +38,7 @@ use std::time::Duration;
 const USAGE: &str = "usage: onyx-check --answer <file|-> --asked <json|@file> \
 (--rpc <url> --chain-id <n> --contract <0x…> [--registry <0x…> [--ladder-state <dir>]] \
 | --unchecked)\n   or: onyx-check --offer <file|-> \
---manifest <file> --max-amount <n> --rpc <url>\n   or: onyx-check --bulk <file|-> --publisher <id> --dataset <id> [--min-version <n>] [--from <n|date>] [--to <n|date>] [--order asc|desc] [--page <n>] \
+--manifest <file> --max-amount <n> --rpc <url> [--url <the URL you asked>]\n   or: onyx-check --bulk <file|-> --publisher <id> --dataset <id> [--min-version <n>] [--from <n|date>] [--to <n|date>] [--order asc|desc] [--page <n>] \
 (--rpc <url> --chain-id <n> --book <0x…> | --unchecked) \
 [--history <node url> [--keys <0x…,0x…>] [--scan-keys-from <block> [--logs-range <n>]]]\n   \
 or: onyx-check --successor <file|-> --publisher <id> --dataset <id> \
@@ -63,6 +63,7 @@ enum Mode {
         manifest: String,
         max_amount: u128,
         rpc: String,
+        url: Option<String>,
     },
     Bulk {
         answer: String,
@@ -90,6 +91,7 @@ const VALUED: &[&str] = &[
     "--offer",
     "--manifest",
     "--max-amount",
+    "--url",
     "--bulk",
     "--from",
     "--to",
@@ -270,9 +272,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Mode, UsageError> 
             )
         })?;
         rpc_url(&rpc)?;
+        let url = v.remove("--url");
         if unchecked || !v.is_empty() {
             return Err(UsageError(format!(
-                "--offer takes only --manifest, --max-amount and --rpc\n{USAGE}"
+                "--offer takes only --manifest, --max-amount, --rpc and --url\n{USAGE}"
             )));
         }
         return Ok(Mode::Offer {
@@ -280,6 +283,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Mode, UsageError> 
             manifest,
             max_amount,
             rpc,
+            url,
         });
     }
     let answer = v
@@ -555,11 +559,18 @@ fn run() -> Result<(Value, i32), UsageError> {
             manifest,
             max_amount,
             rpc,
+            url,
         } => {
             let offer = json_arg(&offer, "offer", false)?;
             let manifest = json_arg(&manifest, "manifest", false)?;
             let rpc = HttpJsonRpc::new(rpc, HyperPost::for_rpc(RPC_TIMEOUT));
-            let o = runtime()?.block_on(check_offer(&offer, &manifest, max_amount, &rpc));
+            let o = runtime()?.block_on(check_offer_for(
+                &offer,
+                &manifest,
+                url.as_deref(),
+                max_amount,
+                &rpc,
+            ));
             Ok((o.report(), o.code()))
         }
     }

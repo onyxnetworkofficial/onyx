@@ -115,6 +115,11 @@ pub struct NodeConfig {
     /// reporter on needs the operator key; `off` keeps receipts on disk
     /// only, which must be chosen explicitly (OPS-L1-F5).
     pub reporter: bool,
+    /// Pay each read to its shard's `OnyxRevenueV3` forwarder (ADR-0069,
+    /// `ONYX_REVENUE_FORWARDERS=on|off`, default off). Only with
+    /// `ONYX_PAYMENTS=self-settle` for now: the node submits every payment
+    /// itself and sweeps any a third party sent first.
+    pub revenue_forwarders: bool,
     /// The facilitator URL (`ONYX_X402_FACILITATOR`, else the public x402.org
     /// facilitator for Base Sepolia); only in facilitator mode.
     pub facilitator_url: Option<String>,
@@ -359,6 +364,20 @@ impl NodeConfig {
         // missing setting (OPS-L1-F5).
         if payments == PaymentMode::Facilitator && reporter && operator_key_file.is_none() {
             return Err("ONYX_PAYMENTS=facilitator posts receipts with ONYX_OPERATOR_KEY_FILE; set it, or set ONYX_REPORTER=off to keep receipts on disk only".into());
+        }
+        let revenue_forwarders = match get("ONYX_REVENUE_FORWARDERS").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(other) => {
+                return Err(format!(
+                    "ONYX_REVENUE_FORWARDERS must be on or off, not {other:?}"
+                ))
+            }
+        };
+        // ADR-0069: a facilitator that settles elsewhere leaves payments at
+        // the forwarders with no node to sweep them; not supported yet.
+        if revenue_forwarders && payments != PaymentMode::SelfSettle {
+            return Err("ONYX_REVENUE_FORWARDERS=on needs ONYX_PAYMENTS=self-settle".into());
         }
         let prepaid = match get("ONYX_PREPAID").as_deref().map(str::trim) {
             None | Some("") => None,
@@ -723,6 +742,7 @@ impl NodeConfig {
             payments,
             operator_key_file,
             reporter,
+            revenue_forwarders,
             facilitator_url,
             trusted_proxies,
             allow_test_labels,

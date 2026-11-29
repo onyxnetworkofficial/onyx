@@ -22,7 +22,9 @@
 //! payment arrived) still reaches the reporter.
 
 use crate::evm_tx::{SendError, Sender};
+use crate::forwarder::{self, ForwarderPin, Pair};
 use crate::journal::{Binding, Journal};
+use crate::observations::OBSERVATION_ROUND;
 use crate::receipts::{record_off_thread, Receipt, ReceiptLog};
 use crate::roots::JsonRpc;
 use crate::x402::{
@@ -68,6 +70,8 @@ struct PendingSettle {
     receipt: Receipt,
     auth: exact_evm::Authorization,
     since: Instant,
+    /// The announced list the payment was for (ADR-0069 metric reads).
+    list: Option<Vec<Pair>>,
 }
 
 /// The pending settles and, with [`SelfSettle::persist`], their journal.
@@ -117,8 +121,9 @@ fn pending_json(
     receipt: &Receipt,
     a: &exact_evm::Authorization,
     since_unix: u64,
+    list: Option<&[Pair]>,
 ) -> Value {
-    json!({
+    let mut v = json!({
         "hash": hash,
         "receipt": receipt.to_json(),
         "auth": {
@@ -130,7 +135,15 @@ fn pending_json(
             "nonce": hex0x(&a.nonce),
         },
         "since": since_unix,
-    })
+    });
+    if let Some(l) = list {
+        v["list"] = l
+            .iter()
+            .map(|(r, s)| json!([r, hex0x(s)]))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    v
 }
 
 fn pending_from_json(id: u64, v: &Value) -> Option<PendingSettle> {
@@ -151,6 +164,15 @@ fn pending_from_json(id: u64, v: &Value) -> Option<PendingSettle> {
         },
         // Its age carries over a restart, so the give-up clock keeps running.
         since: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+        list: match v.get("list") {
+            None => None,
+            Some(l) => Some(
+                l.as_array()?
+                    .iter()
+                    .map(|p| Some((p.get(0)?.as_u64()?, fixed::<32>(p.get(1)?)?)))
+                    .collect::<Option<Vec<Pair>>>()?,
+            ),
+        },
     })
 }
 
@@ -186,8 +208,104 @@ pub fn settle_calldata(
     a: &exact_evm::Authorization,
     signature: &[u8],
 ) -> Vec<u8> {
-    let mut d =
-        selector("settle(uint64,bytes32,(address,uint256,uint256,uint256,bytes32),bytes)").to_vec();
+    book_calldata(
+        "settle(uint64,bytes32,(address,uint256,uint256,uint256,bytes32),bytes)",
+        round,
+        shard,
+        a,
+        signature,
+    )
+}
+
+/// `OnyxRevenueV3.settleTo(uint64,bytes32,(address,uint256,uint256,uint256,bytes32),bytes)`
+/// (ADR-0069 section 2.2): the same arguments as `settle`, paid to the shard's forwarder.
+pub fn settle_to_calldata(
+    round: u64,
+    shard: &Hash32,
+    a: &exact_evm::Authorization,
+    signature: &[u8],
+) -> Vec<u8> {
+    book_calldata(
+        "settleTo(uint64,bytes32,(address,uint256,uint256,uint256,bytes32),bytes)",
+        round,
+        shard,
+        a,
+        signature,
+    )
+}
+
+/// Books per `OnyxRevenueV3.sweepMany` call (its `MAX_SWEEP`).
+pub const MAX_SWEEP: usize = 64;
+
+/// `OnyxRevenueV3.sweepMany((uint64,bytes32)[])`: the array's offset, its
+/// length, then each (round, shard) as two words.
+pub fn sweep_many_calldata(books: &[(u64, Hash32)]) -> Vec<u8> {
+    let pairs: Vec<Pair> = books.iter().map(|(r, s)| (*r, s.0)).collect();
+    pairs_calldata("sweepMany((uint64,bytes32)[])", &pairs)
+}
+
+/// `OnyxRevenueV3.announceList((uint64,bytes32)[])`.
+pub fn announce_list_calldata(list: &[Pair]) -> Vec<u8> {
+    pairs_calldata("announceList((uint64,bytes32)[])", list)
+}
+
+/// `OnyxRevenueV3.sweepList((uint64,bytes32)[])`.
+pub fn sweep_list_calldata(list: &[Pair]) -> Vec<u8> {
+    pairs_calldata("sweepList((uint64,bytes32)[])", list)
+}
+
+/// A call whose only argument is a `(uint64,bytes32)[]`.
+fn pairs_calldata(sig: &str, pairs: &[Pair]) -> Vec<u8> {
+    let mut d = selector(sig).to_vec();
+    d.extend_from_slice(&word_u128(32));
+    d.extend(pairs_tail(pairs));
+    d
+}
+
+/// The tail of a `(uint64,bytes32)[]`: its length, then two words a pair.
+fn pairs_tail(pairs: &[Pair]) -> Vec<u8> {
+    let mut d = Vec::with_capacity(32 + 64 * pairs.len());
+    d.extend_from_slice(&word_u128(pairs.len() as u128));
+    for (round, shard) in pairs {
+        d.extend_from_slice(&word_u128(u128::from(*round)));
+        d.extend_from_slice(shard);
+    }
+    d
+}
+
+/// `OnyxRevenueV3.settleToList((uint64,bytes32)[],(address,uint256,uint256,uint256,bytes32),bytes)`:
+/// seven head words (the list's offset, the authorization inline, the
+/// signature's offset), then the list, then the signature.
+pub fn settle_to_list_calldata(
+    list: &[Pair],
+    a: &exact_evm::Authorization,
+    signature: &[u8],
+) -> Vec<u8> {
+    let mut d = selector(
+        "settleToList((uint64,bytes32)[],(address,uint256,uint256,uint256,bytes32),bytes)",
+    )
+    .to_vec();
+    let list_tail = pairs_tail(list);
+    d.extend_from_slice(&word_u128(7 * 32));
+    d.extend_from_slice(&word_addr(&a.from));
+    d.extend_from_slice(&word_u128(a.value));
+    d.extend_from_slice(&word_u128(u128::from(a.valid_after)));
+    d.extend_from_slice(&word_u128(u128::from(a.valid_before)));
+    d.extend_from_slice(&a.nonce);
+    d.extend_from_slice(&word_u128((7 * 32 + list_tail.len()) as u128));
+    d.extend(list_tail);
+    d.extend(bytes_tail(signature));
+    d
+}
+
+fn book_calldata(
+    sig: &str,
+    round: u64,
+    shard: &Hash32,
+    a: &exact_evm::Authorization,
+    signature: &[u8],
+) -> Vec<u8> {
+    let mut d = selector(sig).to_vec();
     d.extend_from_slice(&word_u128(u128::from(round)));
     d.extend_from_slice(&shard.0);
     d.extend_from_slice(&word_addr(&a.from));
@@ -249,6 +367,16 @@ pub struct SelfSettle<T: JsonRpc> {
     receipts: Arc<ReceiptLog>,
     deadline: Duration,
     pending: Arc<Mutex<PendingSet>>,
+    /// `OnyxRevenueV3`'s forwarders (ADR-0069 slice 3c): payments go to the
+    /// shard's forwarder through `settleTo`, not to `revenue` through `settle`.
+    forwarders: Option<ForwarderPin>,
+    /// Books whose forwarder holds a payment no settle of ours swept (a
+    /// third party used the authorization first); any `sweep` credits it.
+    owed: Arc<Mutex<Vec<(u64, Hash32)>>>,
+    /// Announced lists whose forwarder holds such a payment (`sweepList`).
+    owed_lists: Arc<Mutex<Vec<Vec<Pair>>>>,
+    /// List forwarders known to be announced (ADR-0069 section 3).
+    announced: Arc<Mutex<std::collections::HashSet<[u8; 20]>>>,
 }
 
 impl<T: JsonRpc> std::fmt::Debug for SelfSettle<T> {
@@ -291,6 +419,160 @@ impl<T: JsonRpc> SelfSettle<T> {
             receipts: Arc::new(ReceiptLog::new()),
             deadline,
             pending: Arc::new(Mutex::new(PendingSet::default())),
+            forwarders: None,
+            owed: Arc::new(Mutex::new(Vec::new())),
+            owed_lists: Arc::new(Mutex::new(Vec::new())),
+            announced: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// Settle to `OnyxRevenueV3`'s per-shard forwarders (ADR-0069 slice 3c):
+    /// a payment's `payTo` must be the forwarder of the book that is served,
+    /// it is submitted through `settleTo`, and its arrival is looked for at
+    /// that forwarder. The pin must name this facilitator's revenue contract;
+    /// give the same pin to `ApiState::with_forwarders`.
+    pub fn with_forwarders(mut self, pin: ForwarderPin) -> Result<Self, String> {
+        if pin.revenue != self.revenue {
+            return Err("the forwarder pin names another revenue contract".into());
+        }
+        self.forwarders = Some(pin);
+        Ok(self)
+    }
+
+    /// Where a payment for `(round, shard)` must arrive: its forwarder with a
+    /// pin, else the revenue contract. An observation book pays only the
+    /// treasury and its fact is not named before payment, so with a pin it is
+    /// paid to the revenue contract itself (ADR-0069 section 3; swept to the
+    /// treasury by `sweepUnallocated`).
+    fn dest(&self, round: u64, shard: &Hash32) -> [u8; 20] {
+        match &self.forwarders {
+            Some(_) if round == OBSERVATION_ROUND => self.revenue,
+            Some(p) => forwarder::forwarder_of(&p.revenue, &p.implementation, round, &shard.0),
+            None => self.revenue,
+        }
+    }
+
+    /// The `payTo` a request must name. With a pin it is the forwarder of
+    /// the book in the requirements' `extra.onyx` (which must name this
+    /// revenue contract), and that book must be the one served (`bill`,
+    /// `None` at a verify); `None` when it cannot be read or does not match.
+    fn want_pay_to(
+        &self,
+        bill: Option<(u64, Hash32)>,
+        r: &crate::x402::PaymentRequirements,
+    ) -> Option<[u8; 20]> {
+        let Some(pin) = &self.forwarders else {
+            return Some(self.revenue);
+        };
+        // No book named: only an observation read (or a verify, which moves
+        // nothing) pays the contract itself; any other served book needs its
+        // forwarder (THREATS REV1-LIST-1).
+        let Some(o) = r.extra.as_ref().and_then(|e| e.get("onyx")) else {
+            return match bill {
+                None => Some(self.revenue),
+                Some((round, _)) if round == OBSERVATION_ROUND => Some(self.revenue),
+                Some(_) => None,
+            };
+        };
+        // A metric read: the announced list's forwarder, and the served book
+        // must be one of its members (ADR-0069 section 3).
+        if o.get("list").is_some() {
+            let (revenue, list) = forwarder::list_of_extra(r.extra.as_ref()?)?;
+            if revenue != pin.revenue
+                || bill.is_some_and(|(round, shard)| !list.contains(&(round, shard.0)))
+            {
+                return None;
+            }
+            return forwarder::list_forwarder_of(&pin.revenue, &pin.implementation, &list);
+        }
+        if parse_addr(o.get("revenue")?.as_str()?) != Some(pin.revenue) {
+            return None;
+        }
+        let round = o.get("round")?.as_str()?.parse::<u64>().ok()?;
+        let shard: [u8; 32] = hex::decode(o.get("shard")?.as_str()?.strip_prefix("0x")?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        let book = (round, Hash32(shard));
+        if bill.is_some_and(|b| b != book) {
+            return None;
+        }
+        Some(self.dest(book.0, &book.1))
+    }
+
+    /// Books whose forwarder holds a payment that still needs a `sweep`
+    /// (ADR-0069: open to anyone, any time); taken by the caller.
+    pub fn take_sweeps_owed(&self) -> Vec<(u64, Hash32)> {
+        self.owed
+            .lock()
+            .map(|mut o| std::mem::take(&mut *o))
+            .unwrap_or_default()
+    }
+
+    /// Send `sweepMany` for the books owed a sweep, [`MAX_SWEEP`] per call
+    /// (open to anyone; the payee is fixed on chain, so this only moves the
+    /// payment into the books). A call that sent nothing (key busy or
+    /// stuck, a refusal before the send, a node error) puts its books back;
+    /// one that was sent leaves them, since a later sweep of them is still
+    /// possible by anyone. Returns how many books were in calls that mined.
+    pub async fn sweep_owed(&self) -> usize {
+        let owed = self.take_sweeps_owed();
+        let mut swept = 0;
+        let lists = self
+            .owed_lists
+            .lock()
+            .map(|mut o| std::mem::take(&mut *o))
+            .unwrap_or_default();
+        for list in lists {
+            match self
+                .sender
+                .send(&self.revenue, &sweep_list_calldata(&list), 0, self.deadline)
+                .await
+            {
+                Ok(_) => swept += 1,
+                Err(SendError::Pending(_)) | Err(SendError::Reverted(_)) => {}
+                Err(_) => self.owe_list(list),
+            }
+        }
+        for chunk in owed.chunks(MAX_SWEEP) {
+            match self
+                .sender
+                .send(&self.revenue, &sweep_many_calldata(chunk), 0, self.deadline)
+                .await
+            {
+                Ok(_) => swept += chunk.len(),
+                Err(SendError::Pending(_)) | Err(SendError::Reverted(_)) => {}
+                Err(_) => {
+                    for (round, shard) in chunk {
+                        self.owe_sweep(*round, *shard);
+                    }
+                }
+            }
+        }
+        swept
+    }
+
+    fn owe_list(&self, list: Vec<Pair>) {
+        if let Ok(mut o) = self.owed_lists.lock() {
+            if !o.contains(&list) {
+                o.push(list);
+            }
+        }
+    }
+
+    /// Lists owed a `sweepList` (taken by the caller).
+    pub fn take_lists_owed(&self) -> Vec<Vec<Pair>> {
+        self.owed_lists
+            .lock()
+            .map(|mut o| std::mem::take(&mut *o))
+            .unwrap_or_default()
+    }
+
+    fn owe_sweep(&self, round: u64, shard: Hash32) {
+        if let Ok(mut o) = self.owed.lock() {
+            if !o.contains(&(round, shard)) {
+                o.push((round, shard));
+            }
         }
     }
 
@@ -354,21 +636,26 @@ impl<T: JsonRpc> SelfSettle<T> {
     /// the payer into `OnyxRevenue`: an `AuthorizationUsed(from, nonce)` log
     /// and a `Transfer(from, revenue, value)` log from the token in the same
     /// transaction (M8-L58-F3).
-    async fn arrived(&self, a: &exact_evm::Authorization) -> Result<bool, String> {
+    async fn arrived(&self, a: &exact_evm::Authorization, dest: [u8; 20]) -> Result<bool, String> {
         Ok(matches!(
-            self.use_of(a).await?,
+            self.use_of(a, dest).await?,
             crate::arrival::UseOf::Ours(_)
         ))
     }
 
     /// What became of `a`, by the token's state and its own logs in the
-    /// authorization's window ([`proof_from`]).
-    async fn use_of(&self, a: &exact_evm::Authorization) -> Result<crate::arrival::UseOf, String> {
+    /// authorization's window ([`proof_from`]); `dest` is where it must have
+    /// arrived ([`Self::dest`]).
+    async fn use_of(
+        &self,
+        a: &exact_evm::Authorization,
+        dest: [u8; 20],
+    ) -> Result<crate::arrival::UseOf, String> {
         crate::arrival::use_of(
             self.sender.rpc(),
             &crate::arrival::Payment {
                 token: self.token,
-                revenue: self.revenue,
+                revenue: dest,
                 from: a.from,
                 nonce: a.nonce,
                 value: a.value,
@@ -412,7 +699,23 @@ impl<T: JsonRpc> SelfSettle<T> {
                 keep.push(ps);
                 continue;
             }
-            match self.use_of(&ps.auth).await {
+            // With a pin the payment went where the payer signed it to
+            // (`precheck` made that the named `payTo`).
+            let dest = if self.forwarders.is_some() {
+                ps.auth.to
+            } else {
+                self.revenue
+            };
+            match self.use_of(&ps.auth, dest).await {
+                // ADR-0069: at a forwarder, a sweep credits it; no receipt.
+                Ok(crate::arrival::UseOf::Ours(_)) if self.forwarders.is_some() => {
+                    if let Some(l) = &ps.list {
+                        self.owe_list(l.clone());
+                    } else if dest != self.revenue {
+                        self.owe_sweep(ps.receipt.round, ps.receipt.shard);
+                    }
+                    done.push(ps.id);
+                }
                 Ok(crate::arrival::UseOf::Ours(_)) => {
                     // The receipt is on disk before the pending entry is
                     // removed: a crash in between posts it twice, and the
@@ -465,6 +768,7 @@ impl<T: JsonRpc> SelfSettle<T> {
     async fn check(
         &self,
         req: &FacilitatorRequest,
+        bill: Option<(u64, Hash32)>,
     ) -> Result<(exact_evm::Authorization, Vec<u8>), &'static str> {
         if req.x402_version != X402_VERSION || req.payment_payload.x402_version != X402_VERSION {
             return Err("invalid_x402_version");
@@ -473,8 +777,11 @@ impl<T: JsonRpc> SelfSettle<T> {
             return Err("invalid_payment_requirements");
         }
         let r = &req.payment_requirements;
+        let want = self
+            .want_pay_to(bill, r)
+            .ok_or("invalid_payment_requirements")?;
         if r.network != self.network
-            || parse_addr(&r.pay_to) != Some(self.revenue)
+            || parse_addr(&r.pay_to) != Some(want)
             || parse_addr(&r.asset) != Some(self.token)
         {
             return Err("invalid_payment_requirements");
@@ -553,7 +860,7 @@ impl<T: JsonRpc> SelfSettle<T> {
         req: &FacilitatorRequest,
         (round, shard): (u64, Hash32),
     ) -> Result<SettleResponse, FacilitatorError> {
-        let (auth, sig) = match self.check(req).await {
+        let (auth, sig) = match self.check(req, Some((round, shard))).await {
             Ok(x) => x,
             Err(reason) => return Ok(self.refused(reason, None)),
         };
@@ -566,7 +873,24 @@ impl<T: JsonRpc> SelfSettle<T> {
             Err(e) => return Err(FacilitatorError::Unavailable(e)),
         }
         self.resolve_pending().await;
-        let data = settle_calldata(round, &shard, &auth, &sig);
+        // With a pin: a book's payment goes through `settleTo`; an
+        // observation's straight to the token, `to` = the revenue contract.
+        let list = self.forwarders.as_ref().and_then(|_| {
+            req.payment_requirements
+                .extra
+                .as_ref()
+                .and_then(forwarder::list_of_extra)
+                .map(|(_, l)| l)
+        });
+        let (to, data) = match (&self.forwarders, &list) {
+            (Some(_), Some(l)) => (self.revenue, settle_to_list_calldata(l, &auth, &sig)),
+            (Some(_), None) if round == OBSERVATION_ROUND => (
+                self.token,
+                transfer_with_authorization_calldata(&auth, &sig),
+            ),
+            (Some(_), None) => (self.revenue, settle_to_calldata(round, &shard, &auth, &sig)),
+            (None, _) => (self.revenue, settle_calldata(round, &shard, &auth, &sig)),
+        };
         let receipt = Receipt {
             round,
             shard,
@@ -574,11 +898,7 @@ impl<T: JsonRpc> SelfSettle<T> {
             payer: auth.from,
             nonce: auth.nonce,
         };
-        match self
-            .sender
-            .send(&self.revenue, &data, 0, self.deadline)
-            .await
-        {
+        match self.sender.send(&to, &data, 0, self.deadline).await {
             Ok(m) => Ok(SettleResponse {
                 success: true,
                 error_reason: None,
@@ -617,7 +937,30 @@ impl<T: JsonRpc> SelfSettle<T> {
                         }
                         Ok(self.refused(reason, payer))
                     }
-                    Ok(Failed::Used) => match self.arrived(&auth).await {
+                    Ok(Failed::Used) => match self
+                        .arrived(
+                            &auth,
+                            if self.forwarders.is_some() {
+                                auth.to
+                            } else {
+                                self.revenue
+                            },
+                        )
+                        .await
+                    {
+                        // ADR-0069: it sits at the shard's (or list's)
+                        // forwarder, and any sweep credits it; nothing for
+                        // the receipt path.
+                        Ok(true) if self.forwarders.is_some() => {
+                            if let Some(l) = &list {
+                                self.owe_list(l.clone());
+                            } else if auth.to != self.revenue {
+                                self.owe_sweep(round, shard);
+                            }
+                            Err(FacilitatorError::Unavailable(
+                                "authorization already used and its USDC reached the shard's forwarder; a sweep credits it; the outcome is unknown".into(),
+                            ))
+                        }
                         // In the contract, unallocated: the receipt path
                         // attributes it (total-capped), or skips it if it
                         // was credited already (M8-L58-F3).
@@ -639,7 +982,7 @@ impl<T: JsonRpc> SelfSettle<T> {
                 let h = hash.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut p) = set.lock() {
-                        let v = pending_json(&h, &receipt, &auth, now_unix());
+                        let v = pending_json(&h, &receipt, &auth, now_unix(), list.as_deref());
                         if let Some(&id) = p.write(&[], &[v]).first() {
                             p.list.push(PendingSettle {
                                 id,
@@ -647,6 +990,7 @@ impl<T: JsonRpc> SelfSettle<T> {
                                 receipt,
                                 auth,
                                 since: Instant::now(),
+                                list,
                             });
                         }
                     }
@@ -669,6 +1013,40 @@ impl<T: JsonRpc> SelfSettle<T> {
     }
 }
 
+/// ADR-0069 section 3: the self-settling server announces a metric read's
+/// list itself (`announceList` is open and idempotent), once per list; a list
+/// already announced on chain sends nothing.
+impl<T: JsonRpc> forwarder::ListAnnouncer for SelfSettle<T> {
+    fn ensure_announced<'a>(&'a self, list: &'a [Pair]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let pin = self.forwarders.as_ref().ok_or("no forwarder pin")?;
+            let fw = forwarder::list_forwarder_of(&pin.revenue, &pin.implementation, list)
+                .ok_or("not a list the contract takes")?;
+            if self.announced.lock().is_ok_and(|a| a.contains(&fw)) {
+                return Ok(());
+            }
+            let mut q = selector("announced(address)").to_vec();
+            q.extend_from_slice(&word_addr(&fw));
+            let on_chain = self.sender.call(&self.revenue, &q).await?;
+            if on_chain.last().copied() != Some(1) {
+                self.sender
+                    .send(
+                        &self.revenue,
+                        &announce_list_calldata(list),
+                        0,
+                        self.deadline,
+                    )
+                    .await
+                    .map_err(|e| format!("announceList: {e}"))?;
+            }
+            if let Ok(mut a) = self.announced.lock() {
+                a.insert(fw);
+            }
+            Ok(())
+        })
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -682,7 +1060,7 @@ impl<T: JsonRpc + 'static> Facilitator for SelfSettle<T> {
         req: &'a FacilitatorRequest,
     ) -> BoxFuture<'a, Result<VerifyResponse, FacilitatorError>> {
         Box::pin(async move {
-            let (auth, sig) = match self.check(req).await {
+            let (auth, sig) = match self.check(req, None).await {
                 Ok(x) => x,
                 Err(reason) => {
                     return Ok(VerifyResponse {
@@ -850,6 +1228,10 @@ mod tests {
         logs_err: bool,
         /// `eth_getTransactionReceipt` of a settle fails (set after it).
         receipt_err: Mutex<bool>,
+        /// With `arrived`, the Transfer's recipient (`None`: OnyxRevenue).
+        arrive_at: Option<[u8; 20]>,
+        /// `announced(address)` answers true.
+        list_announced: bool,
     }
 
     fn topic(b: &[u8]) -> String {
@@ -911,7 +1293,11 @@ mod tests {
                 }
                 "eth_getLogs" => Ok(json!([])),
                 "eth_getTransactionReceipt" if params[0] == "0xproof" => {
-                    let to = if self.arrived { REVENUE } else { [0xee; 20] };
+                    let to = if self.arrived {
+                        self.arrive_at.unwrap_or(REVENUE)
+                    } else {
+                        [0xee; 20]
+                    };
                     let nonce = self.nonce_topic.lock().expect("lock").clone();
                     // As FiatToken emits them: AuthorizationUsed, then its
                     // Transfer (OPS-L3-F2).
@@ -938,7 +1324,9 @@ mod tests {
                 "eth_call" => {
                     let data = params[0]["data"].as_str().unwrap_or_default().to_string();
                     let sel = |sig: &str| format!("0x{}", hex::encode(selector(sig)));
-                    if data.starts_with(&sel("authorizationState(address,bytes32)")) {
+                    if data.starts_with(&sel("announced(address)")) {
+                        Ok(json!(format!("0x{:064x}", u8::from(self.list_announced))))
+                    } else if data.starts_with(&sel("authorizationState(address,bytes32)")) {
                         Ok(json!(format!("0x{:064x}", u8::from(self.used))))
                     } else if data.starts_with(&sel("balanceOf(address)")) {
                         Ok(json!(format!(
@@ -1624,6 +2012,7 @@ mod tests {
                 nonce: [1; 32],
             },
             since: Instant::now(),
+            list: None,
         });
         assert_eq!(p.write(&[], &[json!(4)]), vec![10]);
         rt().block_on(async {
@@ -1719,5 +2108,359 @@ mod tests {
     }
 
     const CAST_TWA: &str = "cf09299500000000000000000000000000000000000000000000000000000000000000aa00000000000000000000000000000000000000000000000000000000000000bb00000000000000000000000000000000000000000000000000000000000009c4000000000000000000000000000000000000000000000000000000000000000700000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000000000000000000e000000000000000000000000000000000000000000000000000000000000000020102000000000000000000000000000000000000000000000000000000000000";
+    /// `cast calldata "settleTo(uint64,bytes32,(address,uint256,uint256,uint256,bytes32),bytes)"`
+    /// with the arguments of [`settle_calldata_matches_cast`]: selector
+    /// `0xb65586b4` (`cast sig`), the same words after it.
+    #[test]
+    fn rev1_settle_to_calldata_matches_cast() {
+        let mut shard = [0u8; 32];
+        shard[31] = 7;
+        let mut from = [0u8; 20];
+        from[19] = 0xaa;
+        let mut nonce = [0u8; 32];
+        nonce[31] = 9;
+        let a = exact_evm::Authorization {
+            from,
+            to: [0u8; 20],
+            value: 2_500,
+            valid_after: 0,
+            valid_before: 1_000,
+            nonce,
+        };
+        let d = settle_to_calldata(5, &Hash32(shard), &a, &[1, 2]);
+        assert_eq!(hex::encode(&d[..4]), "b65586b4");
+        assert_eq!(hex::encode(&d[4..]), &CAST_SETTLE[8..]);
+    }
+
+    const IMPL: [u8; 20] = [0x45; 20];
+    const BOOK: (u64, Hash32) = (4, Hash32([9; 32]));
+
+    fn pinned(n: Node) -> SelfSettle<Node> {
+        with(n)
+            .with_forwarders(ForwarderPin {
+                revenue: REVENUE,
+                implementation: IMPL,
+            })
+            .expect("same revenue contract")
+    }
+
+    /// A request to `pay_to` whose `extra.onyx` names `book`, as the server's 402 answer does
+    /// (ADR-0069 slice 3b).
+    fn request_for(pay_to: [u8; 20], book: (u64, Hash32)) -> FacilitatorRequest {
+        let pin = ForwarderPin {
+            revenue: REVENUE,
+            implementation: IMPL,
+        };
+        let mut r = request(pay_to);
+        let extra = pin.extra(r.payment_requirements.extra.take(), book.0, &book.1 .0);
+        r.payment_requirements.extra = Some(extra.clone());
+        r.payment_payload.accepted.extra = Some(extra);
+        r
+    }
+
+    fn fw(book: (u64, Hash32)) -> [u8; 20] {
+        forwarder::forwarder_of(&REVENUE, &IMPL, book.0, &book.1 .0)
+    }
+
+    /// ADR-0069 slice 3c (THREATS REV-1): with the pin, a payment to the served book's
+    /// forwarder verifies, settles through `settleTo` (one transaction, to the revenue
+    /// contract, carrying that book), and records no receipt.
+    #[test]
+    fn rev1_a_pinned_self_settle_pays_the_shards_forwarder() {
+        rt().block_on(async {
+            let f = pinned(mining());
+            let req = request_for(fw(BOOK), BOOK);
+            assert!(f.verify(&req).await.expect("verify").is_valid);
+            let s = f.settle_for(&req, BOOK).await.expect("settle");
+            assert!(s.success, "{s:?}");
+            assert_eq!(f.receipts().pending(), 0);
+            let sent = f.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 1, "one transaction");
+            let raw = sent[0]
+                .trim_matches('"')
+                .trim_start_matches("0x")
+                .to_string();
+            assert!(raw.contains("b65586b4"), "settleTo, not settle");
+            assert!(raw.contains(&hex::encode(BOOK.1 .0)), "the served book");
+            assert!(
+                raw.contains(&hex::encode(REVENUE)),
+                "sent to the revenue contract"
+            );
+        });
+    }
+
+    /// With the pin, a payment to the revenue contract itself, to another book's forwarder,
+    /// or one whose `extra.onyx` names another book, is refused before anything is sent; a
+    /// pin of another revenue contract is refused.
+    #[test]
+    fn rev1_a_pinned_self_settle_refuses_any_other_pay_to() {
+        rt().block_on(async {
+            let f = pinned(mining());
+            let other = (4, Hash32([8; 32]));
+            for req in [
+                request_for(REVENUE, BOOK),
+                request_for(fw(other), BOOK),
+                request_for(fw(BOOK), other),
+            ] {
+                assert!(!f.verify(&req).await.expect("verify").is_valid);
+                let s = f.settle_for(&req, BOOK).await.expect("settle");
+                assert!(!s.success, "{s:?}");
+                assert_eq!(
+                    s.error_reason.as_deref(),
+                    Some("invalid_payment_requirements")
+                );
+            }
+            // No `extra.onyx` at all: the book cannot be told.
+            assert!(!f.verify(&request(fw(BOOK))).await.expect("verify").is_valid);
+            let s = f
+                .settle_for(&request(fw(BOOK)), BOOK)
+                .await
+                .expect("settle");
+            assert!(!s.success, "{s:?}");
+            assert!(f.sender.rpc().sent.lock().expect("lock").is_empty());
+            assert!(with(mining())
+                .with_forwarders(ForwarderPin {
+                    revenue: [0x77; 20],
+                    implementation: IMPL,
+                })
+                .is_err());
+        });
+    }
+
+    /// With the pin, an authorization a third party used first, whose USDC the token's logs
+    /// show at the book's forwarder, is an unknown outcome: nothing is sent, no receipt is
+    /// queued (`OnyxRevenueV3` has no `credit`), and the book is owed a sweep. One that went
+    /// to the revenue contract instead is not ours at that book.
+    #[test]
+    fn rev1_a_used_authorization_at_the_forwarder_is_owed_a_sweep() {
+        rt().block_on(async {
+            let f = pinned(Node {
+                estimate_err: REVERTS,
+                used: true,
+                arrived: true,
+                arrive_at: Some(fw(BOOK)),
+                ..mining()
+            });
+            let req = request_for(fw(BOOK), BOOK);
+            let e = f.settle_for(&req, BOOK).await;
+            assert!(e.is_err(), "unknown outcome, never a success: {e:?}");
+            assert_eq!(f.receipts().pending(), 0);
+            assert_eq!(f.take_sweeps_owed(), vec![BOOK]);
+            assert!(f.take_sweeps_owed().is_empty(), "taken once");
+            assert!(f.sender.rpc().sent.lock().expect("lock").is_empty());
+
+            let g = pinned(Node {
+                estimate_err: REVERTS,
+                used: true,
+                arrived: true,
+                ..mining()
+            });
+            let s = g.settle_for(&req, BOOK).await.expect("settle");
+            assert_eq!(s.error_reason.as_deref(), Some("invalid_transaction_state"));
+            assert!(g.take_sweeps_owed().is_empty());
+        });
+    }
+
+    /// `cast calldata "sweepMany((uint64,bytes32)[])" "[(4,0x09..09),(5,0x..07)]"`.
+    #[test]
+    fn rev1_sweep_many_calldata_matches_cast() {
+        let mut seven = [0u8; 32];
+        seven[31] = 7;
+        let d = sweep_many_calldata(&[BOOK, (5, Hash32(seven))]);
+        assert_eq!(hex::encode(d), CAST_SWEEP_MANY);
+    }
+
+    /// ADR-0069 slice 3d: a book owed a sweep is swept once by `sweep_owed` (one `sweepMany`
+    /// to the revenue contract); a busy key sends nothing and keeps the book owed.
+    #[test]
+    fn rev1_owed_books_are_swept_once_and_kept_when_nothing_was_sent() {
+        rt().block_on(async {
+            let f = pinned(mining());
+            f.owe_sweep(BOOK.0, BOOK.1);
+            f.owe_sweep(BOOK.0, BOOK.1);
+            assert_eq!(f.sweep_owed().await, 1);
+            let sent = f.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].contains("9143b752"), "sweepMany");
+            assert_eq!(f.sweep_owed().await, 0, "nothing owed any more");
+            assert_eq!(f.sender.rpc().sent.lock().expect("lock").len(), 1);
+
+            let g = pinned(Node {
+                estimate_err: REVERTS,
+                ..mining()
+            });
+            g.owe_sweep(BOOK.0, BOOK.1);
+            assert_eq!(g.sweep_owed().await, 0);
+            assert!(g.sender.rpc().sent.lock().expect("lock").is_empty());
+            assert_eq!(g.take_sweeps_owed(), vec![BOOK], "kept for the next post");
+        });
+    }
+
+    /// THREATS REV1-LIST-1 (observation half): with the pin, an observation read (bill
+    /// `(OBSERVATION_ROUND, fact)`, no book named before payment) pays the revenue contract
+    /// itself, submitted to the token (`transferWithAuthorization`, `to` = the contract), with
+    /// no receipt; a shard's read without its book named is refused.
+    #[test]
+    fn rev1_a_pinned_observation_read_pays_the_contract_through_the_token() {
+        rt().block_on(async {
+            let f = pinned(mining());
+            let fact = (OBSERVATION_ROUND, Hash32([0x0f; 32]));
+            assert!(f.verify(&request(REVENUE)).await.expect("verify").is_valid);
+            let s = f.settle_for(&request(REVENUE), fact).await.expect("settle");
+            assert!(s.success, "{s:?}");
+            assert_eq!(f.receipts().pending(), 0);
+            let sent = f.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 1);
+            let twa = hex::encode(selector(
+                "transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,bytes)",
+            ));
+            assert!(sent[0].contains(&twa), "the token's own call");
+            assert!(sent[0].contains(&hex::encode(USDC)), "sent to the token");
+            assert!(!sent[0].contains("b65586b4"), "not settleTo");
+            let s = f.settle_for(&request(REVENUE), BOOK).await.expect("settle");
+            assert_eq!(
+                s.error_reason.as_deref(),
+                Some("invalid_payment_requirements")
+            );
+            assert_eq!(f.sender.rpc().sent.lock().expect("lock").len(), 1);
+        });
+    }
+
+    /// `cast calldata "settleToList((uint64,bytes32)[],(address,uint256,uint256,uint256,bytes32),bytes)"
+    /// "[(4,0x09..09),(5,0x..07)]" "(0x..aa,2500,0,1000,0x..09)" 0x0102`.
+    #[test]
+    fn rev1_settle_to_list_calldata_matches_cast() {
+        let mut seven = [0u8; 32];
+        seven[31] = 7;
+        let mut from = [0u8; 20];
+        from[19] = 0xaa;
+        let mut nonce = [0u8; 32];
+        nonce[31] = 9;
+        let a = exact_evm::Authorization {
+            from,
+            to: [0u8; 20],
+            value: 2_500,
+            valid_after: 0,
+            valid_before: 1_000,
+            nonce,
+        };
+        let d = settle_to_list_calldata(&[(4, [9; 32]), (5, seven)], &a, &[1, 2]);
+        assert_eq!(hex::encode(d), CAST_SETTLE_TO_LIST);
+        assert_eq!(
+            hex::encode(&announce_list_calldata(&[(4, [9; 32])])[..4]),
+            "f3d2b9bb"
+        );
+        assert_eq!(
+            hex::encode(&sweep_list_calldata(&[(4, [9; 32])])[..4]),
+            "711dd9c6"
+        );
+    }
+
+    const LIST: [Pair; 2] = [(4, [8; 32]), (4, [9; 32])];
+
+    fn list_fw() -> [u8; 20] {
+        forwarder::list_forwarder_of(&REVENUE, &IMPL, &LIST).expect("list")
+    }
+
+    /// A metric read's request: `payTo` the list's forwarder, `extra.onyx.list` the list.
+    fn request_list(pay_to: [u8; 20], list: &[Pair]) -> FacilitatorRequest {
+        let pin = ForwarderPin {
+            revenue: REVENUE,
+            implementation: IMPL,
+        };
+        let mut r = request(pay_to);
+        let extra = pin.list_extra(r.payment_requirements.extra.take(), list);
+        r.payment_requirements.extra = Some(extra.clone());
+        r.payment_payload.accepted.extra = Some(extra);
+        r
+    }
+
+    /// ADR-0069 section 3 (THREATS REV1-LIST-1): with the pin, a metric read paid to its
+    /// list's forwarder settles through `settleToList` when the served book is a member; a
+    /// served book outside the list, or a `payTo` that is not the list's forwarder, is refused
+    /// before anything is sent. A pending list settle keeps its list in the journal.
+    #[test]
+    fn rev1_a_pinned_list_payment_settles_to_the_list() {
+        rt().block_on(async {
+            let f = pinned(mining());
+            let req = request_list(list_fw(), &LIST);
+            assert!(f.verify(&req).await.expect("verify").is_valid);
+            let s = f.settle_for(&req, BOOK).await.expect("settle");
+            assert!(s.success, "{s:?}");
+            let sent = f.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].contains("3e318335"), "settleToList");
+            let g = pinned(mining());
+            let outside = g
+                .settle_for(&req, (4, Hash32([7; 32])))
+                .await
+                .expect("settle");
+            assert_eq!(
+                outside.error_reason.as_deref(),
+                Some("invalid_payment_requirements")
+            );
+            let wrong = request_list(fw(BOOK), &LIST);
+            let s = g.settle_for(&wrong, BOOK).await.expect("settle");
+            assert_eq!(
+                s.error_reason.as_deref(),
+                Some("invalid_payment_requirements")
+            );
+            assert!(g.sender.rpc().sent.lock().expect("lock").is_empty());
+        });
+        let a = exact_evm::Authorization {
+            from: [0xaa; 20],
+            to: list_fw(),
+            value: 2_500,
+            valid_after: 0,
+            valid_before: 1_000,
+            nonce: [1; 32],
+        };
+        let receipt = Receipt {
+            round: 4,
+            shard: Hash32([9; 32]),
+            amount: 2_500,
+            payer: [0xaa; 20],
+            nonce: [1; 32],
+        };
+        let v = pending_json("0xhash", &receipt, &a, now_unix(), Some(&LIST));
+        let back = pending_from_json(3, &v).expect("pending");
+        assert_eq!(back.list.as_deref(), Some(&LIST[..]));
+        let plain = pending_json("0xhash", &receipt, &a, now_unix(), None);
+        assert!(pending_from_json(3, &plain)
+            .expect("pending")
+            .list
+            .is_none());
+    }
+
+    /// ADR-0069 section 3: a list not yet announced is announced with one `announceList`
+    /// and then remembered; one the contract already shows as announced sends nothing.
+    #[test]
+    fn rev1_the_server_announces_a_list_once() {
+        use crate::forwarder::ListAnnouncer;
+        rt().block_on(async {
+            let f = pinned(mining());
+            f.ensure_announced(&LIST).await.expect("announced");
+            f.ensure_announced(&LIST).await.expect("remembered");
+            let sent = f.sender.rpc().sent.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 1, "one announceList");
+            assert!(sent[0].contains("f3d2b9bb"));
+            let g = pinned(Node {
+                list_announced: true,
+                ..mining()
+            });
+            g.ensure_announced(&LIST).await.expect("already announced");
+            assert!(g.sender.rpc().sent.lock().expect("lock").is_empty());
+            assert!(
+                with(mining()).ensure_announced(&LIST).await.is_err(),
+                "no pin"
+            );
+            assert!(g.ensure_announced(&[]).await.is_err(), "not a list");
+        });
+    }
+
+    const CAST_SETTLE_TO_LIST: &str = "3e31833500000000000000000000000000000000000000000000000000000000000000e000000000000000000000000000000000000000000000000000000000000000aa00000000000000000000000000000000000000000000000000000000000009c4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000409090909090909090909090909090909090909090909090909090909090909090000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000700000000000000000000000000000000000000000000000000000000000000020102000000000000000000000000000000000000000000000000000000000000";
+
+    const CAST_SWEEP_MANY: &str = "9143b752000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000004090909090909090909090909090909090909090909090909090909090909090900000000000000000000000000000000000000000000000000000000000000050000000000000000000000000000000000000000000000000000000000000007";
+
     const CAST_SETTLE: &str = "92b4a0d40000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000700000000000000000000000000000000000000000000000000000000000000aa00000000000000000000000000000000000000000000000000000000000009c4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000000009000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000020102000000000000000000000000000000000000000000000000000000000000";
 }

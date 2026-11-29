@@ -135,6 +135,9 @@ pub type Registrar = Arc<dyn Fn(u64, Hash32) -> Option<Vec<u8>> + Send + Sync>;
 pub struct Posted {
     /// Pending self-settles resolved into receipts before the post.
     pub resolved: usize,
+    /// Books a `sweepMany` moved payments into before the post (ADR-0069:
+    /// payments a third party sent to a forwarder first).
+    pub swept: usize,
     /// Receipts in the `credit` calls this post sent or looked at (0: none).
     pub posted: usize,
     /// Receipts the contract credited.
@@ -572,6 +575,7 @@ impl<T: JsonRpc> Reporter<T> {
         let mut out = Posted::default();
         if let Some(s) = &self.settle {
             out.resolved = s.resolve_pending().await;
+            out.swept = s.sweep_owed().await;
         }
         let mut flights = self.in_flight.lock().await;
         let mut unregistered = Vec::new();

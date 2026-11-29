@@ -2313,6 +2313,11 @@ pub struct PayToPin {
     /// sets it after deploy. When given, [`PayToPin::check_code`] reads
     /// `reporter()` on the client's own node and refuses another.
     pub reporter: Option<[u8; 20]>,
+    /// The pinned contract is an `OnyxRevenueV3` whose reads are paid to
+    /// per-shard forwarders (ADR-0069; manifest `revenueForwarders`, optional,
+    /// default false). [`PayToPin::check_code`] then reads its
+    /// `forwarderImpl()`, which the code hash binds (an immutable).
+    pub forwarders: bool,
 }
 
 /// A [`PayToPin`] the client's own node confirmed: the only way to choose a
@@ -2320,6 +2325,9 @@ pub struct PayToPin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPin {
     pin: PayToPin,
+    /// `forwarderImpl()` of the pinned `OnyxRevenueV3`, when the pin has
+    /// forwarders.
+    forwarder_impl: Option<[u8; 20]>,
 }
 
 /// Why a client refuses to pay.
@@ -2349,6 +2357,19 @@ pub enum PinError {
         /// The manifest's `reporter`.
         want: String,
     },
+    /// The book a forwarder payment is for is not registered in the pinned
+    /// `OnyxRevenueV3` (ADR-0069 section 5.3): not final, or not a book at all.
+    #[error("book (round {round}, shard {shard}) is not registered in the pinned OnyxRevenue")]
+    BookNotRegistered {
+        /// The book's round.
+        round: u64,
+        /// The book's shard.
+        shard: String,
+    },
+    /// A metric read's list is not announced in the pinned contract (ADR-0069
+    /// section 5.3).
+    #[error("the list forwarder {0} is not announced in the pinned OnyxRevenue")]
+    ListNotAnnounced(String),
     /// The client's node is on another chain than the pin.
     #[error("the node is on chain {got}, the pin is for chain {want}")]
     WrongChain {
@@ -2417,6 +2438,15 @@ impl PayToPin {
                     ))?,
             ),
         };
+        let forwarders = match v.get("revenueForwarders") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(PinError::Manifest(
+                    "revenueForwarders must be true or false",
+                ))
+            }
+        };
         Ok(PayToPin {
             chain_id,
             network: format!("eip155:{chain_id}"),
@@ -2424,6 +2454,7 @@ impl PayToPin {
             pay_to,
             code_hash,
             reporter,
+            forwarders,
         })
     }
 
@@ -2481,8 +2512,53 @@ impl PayToPin {
                 });
             }
         }
-        Ok(VerifiedPin { pin: self.clone() })
+        let forwarder_impl = if self.forwarders {
+            let data = format!("0x{}", hex::encode(&keccak256(b"forwarderImpl()").0[..4]));
+            let out = rpc
+                .call(
+                    "eth_call",
+                    serde_json::json!([{"to": addr, "data": data}, "latest"]),
+                )
+                .await
+                .map_err(PinError::Rpc)?;
+            let word = hex::decode(out.as_str().unwrap_or_default().trim_start_matches("0x"))
+                .map_err(|e| PinError::Rpc(format!("forwarderImpl(): {e}")))?;
+            if word.len() != 32 || word[..12].iter().any(|b| *b != 0) || word[12..] == [0u8; 20] {
+                return Err(PinError::Rpc(
+                    "forwarderImpl(): not a non-zero address word".into(),
+                ));
+            }
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&word[12..]);
+            Some(a)
+        } else {
+            None
+        };
+        Ok(VerifiedPin {
+            pin: self.clone(),
+            forwarder_impl,
+        })
     }
+}
+
+/// The (round, shard) a read URL names in its path: `/v1/proofs/{round}/{shard}/{index}` or
+/// `/v1/export/{round}/{shard}` (ADR-0069 section 3). Scheme, host and query are ignored.
+pub fn book_of_url(url: &str) -> Option<(u64, [u8; 32])> {
+    let path = &url[url.find("/v1/")?..];
+    let path = path.split(['?', '#']).next()?;
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let (round, shard) = match parts.as_slice() {
+        ["v1", "proofs", r, s, _] | ["v1", "export", r, s] => (*r, *s),
+        _ => return None,
+    };
+    let digits = shard
+        .strip_prefix("0x")
+        .or_else(|| shard.strip_prefix("0X"))?;
+    let mut sh = [0u8; 32];
+    if digits.len() != 64 || hex::decode_to_slice(digits, &mut sh).is_err() {
+        return None;
+    }
+    Some((round.parse().ok()?, sh))
 }
 
 impl VerifiedPin {
@@ -2508,6 +2584,172 @@ impl VerifiedPin {
             })
             .ok_or_else(|| PinError::NotPinned {
                 pinned: format!("0x{}", hex::encode(p.pay_to)),
+                network: p.network.clone(),
+                offered: pr.accepts.iter().map(|r| r.pay_to.clone()).collect(),
+            })
+    }
+
+    /// The book a requirement for the read at `url` pays, with forwarders:
+    /// the (round, shard) of a proof or export URL, else for a settlement read
+    /// the book its `extra.onyx` names (which must name the pinned contract);
+    /// `None` for other reads and without forwarders.
+    pub fn paid_book(
+        &self,
+        r: &crate::x402::PaymentRequirements,
+        url: &str,
+    ) -> Option<(u64, [u8; 32])> {
+        self.forwarder_impl?;
+        if let Some(b) = book_of_url(url) {
+            return Some(b);
+        }
+        if !url.contains("/v1/settlement/") {
+            return None;
+        }
+        let o = r.extra.as_ref()?.get("onyx")?;
+        if o.get("revenue")?.as_str().and_then(addr20) != Some(self.pin.pay_to) {
+            return None;
+        }
+        let round = o.get("round")?.as_str()?.parse::<u64>().ok()?;
+        let shard = o.get("shard")?.as_str().and_then(hash32)?;
+        Some((round, shard))
+    }
+
+    /// The announced list a requirement for a metric read at `url` pays, with
+    /// forwarders: `extra.onyx.list` (which must name the pinned contract and
+    /// be a list the contract takes); `None` for other reads.
+    pub fn paid_list(
+        &self,
+        r: &crate::x402::PaymentRequirements,
+        url: &str,
+    ) -> Option<Vec<crate::forwarder::Pair>> {
+        self.forwarder_impl?;
+        if !url.contains("/v1/metrics/") {
+            return None;
+        }
+        let (revenue, list) = crate::forwarder::list_of_extra(r.extra.as_ref()?)?;
+        (revenue == self.pin.pay_to).then_some(list)
+    }
+
+    /// ADR-0069 section 5.3 for a metric read, before signing: the list is
+    /// announced in the pinned contract (`announced(listForwarderOf(list))`)
+    /// and every member is registered ([`Self::check_book`]), on the client's
+    /// own node. Not checked here: each member's recipe and `as_of` (the
+    /// caller's metric rules).
+    pub async fn check_list<T: crate::roots::JsonRpc + ?Sized>(
+        &self,
+        rpc: &T,
+        list: &[crate::forwarder::Pair],
+    ) -> Result<(), PinError> {
+        let imp = self
+            .forwarder_impl
+            .ok_or(PinError::Manifest("the pin has no forwarders"))?;
+        let fw = crate::forwarder::list_forwarder_of(&self.pin.pay_to, &imp, list)
+            .ok_or(PinError::Manifest("not a list the contract takes"))?;
+        let mut data = keccak256(b"announced(address)").0[..4].to_vec();
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend_from_slice(&fw);
+        let out = rpc
+            .call(
+                "eth_call",
+                serde_json::json!([{"to": format!("0x{}", hex::encode(self.pin.pay_to)),
+                    "data": format!("0x{}", hex::encode(&data))}, "latest"]),
+            )
+            .await
+            .map_err(PinError::Rpc)?;
+        let word = hex::decode(out.as_str().unwrap_or_default().trim_start_matches("0x"))
+            .map_err(|e| PinError::Rpc(format!("announced(): {e}")))?;
+        if word.len() != 32 || word[..31].iter().any(|b| *b != 0) || word[31] != 1 {
+            return Err(PinError::ListNotAnnounced(format!("0x{}", hex::encode(fw))));
+        }
+        for (round, shard) in list {
+            self.check_book(rpc, *round, shard).await?;
+        }
+        Ok(())
+    }
+
+    /// ADR-0069 section 5.3, before signing a payment to a forwarder: the
+    /// book is registered in the pinned `OnyxRevenueV3` on the client's own
+    /// node (`books(round, shard).registered`; `register` takes only a final
+    /// shard, so a registered book is final).
+    pub async fn check_book<T: crate::roots::JsonRpc + ?Sized>(
+        &self,
+        rpc: &T,
+        round: u64,
+        shard: &[u8; 32],
+    ) -> Result<(), PinError> {
+        let mut data = keccak256(b"books(uint64,bytes32)").0[..4].to_vec();
+        let mut w = [0u8; 32];
+        w[24..].copy_from_slice(&round.to_be_bytes());
+        data.extend_from_slice(&w);
+        data.extend_from_slice(shard);
+        let out = rpc
+            .call(
+                "eth_call",
+                serde_json::json!([{"to": format!("0x{}", hex::encode(self.pin.pay_to)),
+                    "data": format!("0x{}", hex::encode(&data))}, "latest"]),
+            )
+            .await
+            .map_err(PinError::Rpc)?;
+        let words = hex::decode(out.as_str().unwrap_or_default().trim_start_matches("0x"))
+            .map_err(|e| PinError::Rpc(format!("books(): {e}")))?;
+        if words.len() < 32 * 8 {
+            return Err(PinError::Rpc("books(): not a book".into()));
+        }
+        let registered = words[..31].iter().all(|b| *b == 0) && words[31] == 1;
+        if !registered {
+            return Err(PinError::BookNotRegistered {
+                round,
+                shard: format!("0x{}", hex::encode(shard)),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Self::select`] for the read at `url`, the URL the client built
+    /// itself (never the 402's own `resource.url`). With forwarders
+    /// (ADR-0069 section 5.1) the `payTo` must be the forwarder of the book
+    /// the URL names; for `/v1/settlement/` the book is the one the
+    /// requirement's `extra.onyx` names (the server's word, narrowed: check it
+    /// is final and of the market's metric before signing); any other read
+    /// pays the pinned contract itself. Without forwarders, as
+    /// [`Self::select`].
+    pub fn select_for<'a>(
+        &self,
+        pr: &'a crate::x402::PaymentRequired,
+        url: &str,
+    ) -> Result<&'a crate::x402::PaymentRequirements, PinError> {
+        let Some(implementation) = self.forwarder_impl else {
+            return self.select(pr);
+        };
+        let p = &self.pin;
+        let fw = |round: u64, shard: &[u8; 32]| {
+            crate::forwarder::forwarder_of(&p.pay_to, &implementation, round, shard)
+        };
+        let url_book = book_of_url(url);
+        let want = |r: &crate::x402::PaymentRequirements| -> Option<[u8; 20]> {
+            if url.contains("/v1/metrics/") {
+                let list = self.paid_list(r, url)?;
+                return crate::forwarder::list_forwarder_of(&p.pay_to, &implementation, &list);
+            }
+            match self.paid_book(r, url) {
+                Some((round, shard)) => Some(fw(round, &shard)),
+                None if url.contains("/v1/settlement/") => None,
+                None => Some(p.pay_to),
+            }
+        };
+        pr.accepts
+            .iter()
+            .find(|r| {
+                r.scheme == "exact"
+                    && r.network == p.network
+                    && addr20(&r.asset) == Some(p.asset)
+                    && want(r).is_some_and(|w| addr20(&r.pay_to) == Some(w))
+            })
+            .ok_or_else(|| PinError::NotPinned {
+                pinned: match url_book {
+                    Some((round, shard)) => format!("0x{}", hex::encode(fw(round, &shard))),
+                    None => format!("0x{}", hex::encode(p.pay_to)),
+                },
                 network: p.network.clone(),
                 offered: pr.accepts.iter().map(|r| r.pay_to.clone()).collect(),
             })
@@ -2723,6 +2965,216 @@ mod pin_tests {
                     want: 84_532
                 })
             );
+        });
+    }
+
+    /// A V3 node: `forwarderImpl()` answers `implementation`; `books()`
+    /// answers a book registered or not.
+    struct V3 {
+        implementation: [u8; 20],
+        registered: bool,
+    }
+
+    impl JsonRpc for V3 {
+        fn call<'a>(&'a self, method: &'a str, p: Value) -> BoxFuture<'a, Result<Value, String>> {
+            let books = format!(
+                "0x{}",
+                hex::encode(&keccak256(b"books(uint64,bytes32)").0[..4])
+            );
+            let announced = format!(
+                "0x{}",
+                hex::encode(&keccak256(b"announced(address)").0[..4])
+            );
+            let data = p[0]["data"].as_str().unwrap_or_default().to_string();
+            let r = match method {
+                "eth_call" if data.starts_with(&announced) => {
+                    Ok(json!(format!("0x{:064x}", u8::from(self.registered))))
+                }
+                "eth_chainId" => Ok(json!("0x14a34")),
+                "eth_getCode" => Ok(json!(format!("0x{}", hex::encode(CODE)))),
+                "eth_call"
+                    if p[0]["data"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(&books) =>
+                {
+                    Ok(json!(format!(
+                        "0x{:064x}{}",
+                        u8::from(self.registered),
+                        "00".repeat(32 * 7)
+                    )))
+                }
+                "eth_call" => Ok(json!(format!(
+                    "0x{}{}",
+                    "00".repeat(12),
+                    hex::encode(self.implementation)
+                ))),
+                _ => Err(method.to_string()),
+            };
+            Box::pin(async move { r })
+        }
+    }
+
+    /// ADR-0069 slice 4 (THREATS REV-1): with `revenueForwarders`, the client reads the
+    /// forwarder implementation on its own node and takes only the `payTo` it derives from the
+    /// URL it built: the book's forwarder for a proof or an export, never the contract itself
+    /// nor another book's forwarder; a settlement read takes the forwarder of the book in
+    /// `extra.onyx`; any other read pays the contract. A pin without forwarders is unchanged.
+    #[test]
+    fn rev1_the_client_derives_pay_to_from_the_url_it_built() {
+        let mut m = manifest(keccak256(CODE).0);
+        m["revenueForwarders"] = json!(true);
+        let pin = PayToPin::from_manifest(&m).expect("pin");
+        let imp = [0x45; 20];
+        let v = rt()
+            .block_on(pin.check_code(&V3 {
+                implementation: imp,
+                registered: true,
+            }))
+            .expect("verified");
+        let revenue = addr20(REVENUE).expect("addr");
+        let shard = [0x0b; 32];
+        let fw = crate::forwarder::forwarder_of(&revenue, &imp, 3, &shard);
+        let fw_hex = format!("0x{}", hex::encode(fw));
+        let url = format!(
+            "https://api.example/v1/proofs/3/0x{}/12?x=1",
+            hex::encode(shard)
+        );
+        assert_eq!(book_of_url(&url), Some((3, shard)));
+        assert!(v.select_for(&challenge(&fw_hex), &url).is_ok());
+        assert!(
+            v.select_for(&challenge(REVENUE), &url).is_err(),
+            "the contract itself"
+        );
+        let other = crate::forwarder::forwarder_of(&revenue, &imp, 4, &shard);
+        assert!(v
+            .select_for(&challenge(&format!("0x{}", hex::encode(other))), &url)
+            .is_err());
+        let export = format!("https://api.example/v1/export/3/0x{}", hex::encode(shard));
+        assert!(v.select_for(&challenge(&fw_hex), &export).is_ok());
+        // Settlement: the book in extra.onyx, which must name the pinned contract.
+        let mut pr = challenge(&fw_hex);
+        pr.accepts[0].extra = Some(json!({"onyx": {"revenue": REVENUE, "round": "3",
+            "shard": format!("0x{}", hex::encode(shard))}}));
+        let s_url = "https://api.example/v1/settlement/m1";
+        assert!(v.select_for(&pr, s_url).is_ok());
+        pr.accepts[0].extra = Some(
+            json!({"onyx": {"revenue": "0x7777777777777777777777777777777777777777",
+            "round": "3", "shard": format!("0x{}", hex::encode(shard))}}),
+        );
+        assert!(v.select_for(&pr, s_url).is_err());
+        assert!(
+            v.select_for(&challenge(&fw_hex), s_url).is_err(),
+            "no extra.onyx"
+        );
+        // Observations and other reads pay the contract.
+        let o_url = "https://api.example/v1/observations/x";
+        assert!(v.select_for(&challenge(REVENUE), o_url).is_ok());
+        assert!(v.select_for(&challenge(&fw_hex), o_url).is_err());
+        // A malformed switch is refused; without it nothing changes.
+        m["revenueForwarders"] = json!("yes");
+        assert!(PayToPin::from_manifest(&m).is_err());
+        let plain = rt()
+            .block_on(
+                PayToPin::from_manifest(&manifest(keccak256(CODE).0))
+                    .expect("pin")
+                    .check_code(&node()),
+            )
+            .expect("verified");
+        assert!(plain.select_for(&challenge(REVENUE), &url).is_ok());
+        assert!(plain.select_for(&challenge(&fw_hex), &url).is_err());
+        // A zero implementation is refused at the check.
+        assert!(rt()
+            .block_on(pin.check_code(&V3 {
+                implementation: [0; 20],
+                registered: true,
+            }))
+            .is_err());
+    }
+
+    /// ADR-0069 section 5.3: the book a forwarder payment is for must be registered (so final)
+    /// in the pinned contract on the client's own node; the book is the URL's, or for a
+    /// settlement read the one `extra.onyx` names.
+    #[test]
+    fn rev1_the_client_checks_the_book_is_registered_before_signing() {
+        let mut m = manifest(keccak256(CODE).0);
+        m["revenueForwarders"] = json!(true);
+        let pin = PayToPin::from_manifest(&m).expect("pin");
+        let shard = [0x0b; 32];
+        let url = format!("https://api.example/v1/export/3/0x{}", hex::encode(shard));
+        rt().block_on(async {
+            let yes = V3 {
+                implementation: [0x45; 20],
+                registered: true,
+            };
+            let v = pin.check_code(&yes).await.expect("verified");
+            let r = challenge(REVENUE).accepts[0].clone();
+            assert_eq!(v.paid_book(&r, &url), Some((3, shard)));
+            assert_eq!(
+                v.paid_book(&r, "https://api.example/v1/observations/x"),
+                None
+            );
+            v.check_book(&yes, 3, &shard).await.expect("registered");
+            let no = V3 {
+                implementation: [0x45; 20],
+                registered: false,
+            };
+            let e = v
+                .check_book(&no, 3, &shard)
+                .await
+                .expect_err("not registered");
+            assert!(
+                matches!(e, PinError::BookNotRegistered { round: 3, .. }),
+                "{e}"
+            );
+        });
+    }
+
+    /// ADR-0069 section 5.3 for a metric read: the client takes only the forwarder of the list
+    /// in `extra.onyx.list` (naming the pinned contract), and before signing checks the list is
+    /// announced and every member registered on its own node.
+    #[test]
+    fn rev1_the_client_takes_and_checks_a_metric_list() {
+        let mut m = manifest(keccak256(CODE).0);
+        m["revenueForwarders"] = json!(true);
+        let pin = PayToPin::from_manifest(&m).expect("pin");
+        let imp = [0x45; 20];
+        let revenue = addr20(REVENUE).expect("addr");
+        let list = vec![(3, [0x0a; 32]), (3, [0x0b; 32])];
+        let fw = crate::forwarder::list_forwarder_of(&revenue, &imp, &list).expect("list");
+        let url = "https://api.example/v1/metrics/m.flow?subject=entity:a";
+        let lp = crate::forwarder::ForwarderPin {
+            revenue,
+            implementation: imp,
+        };
+        let offer = |pay_to: [u8; 20], l: &[crate::forwarder::Pair]| {
+            let mut pr = challenge(&format!("0x{}", hex::encode(pay_to)));
+            pr.accepts[0].extra = Some(lp.list_extra(None, l));
+            pr
+        };
+        rt().block_on(async {
+            let yes = V3 {
+                implementation: imp,
+                registered: true,
+            };
+            let v = pin.check_code(&yes).await.expect("verified");
+            let pr = offer(fw, &list);
+            let r = v.select_for(&pr, url).expect("the list forwarder");
+            assert_eq!(v.paid_list(r, url), Some(list.clone()));
+            v.check_list(&yes, &list)
+                .await
+                .expect("announced and registered");
+            // Another list's forwarder, the contract itself, or no list: refused.
+            let other =
+                crate::forwarder::list_forwarder_of(&revenue, &imp, &list[..1]).expect("list");
+            assert!(v.select_for(&offer(other, &list), url).is_err());
+            assert!(v.select_for(&challenge(REVENUE), url).is_err());
+            let no = V3 {
+                implementation: imp,
+                registered: false,
+            };
+            let e = v.check_list(&no, &list).await.expect_err("not announced");
+            assert!(matches!(e, PinError::ListNotAnnounced(_)), "{e}");
         });
     }
 }
