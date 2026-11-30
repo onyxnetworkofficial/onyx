@@ -91,58 +91,68 @@ def loopback(text, worker, site):
             os.makedirs(os.path.dirname(os.path.join(www, rel)), exist_ok=True)
             with open(os.path.join(www, rel), "w") as f:
                 f.write(body)
-        # Global options get `auto_https off`; every site address becomes a loopback http one; the
-        # site's root is the planted tree.
-        lines, port, n_sites, opts = [], free_port(), 0, None
-        for line in text.splitlines():
-            if opts is None and line.strip() and not line.lstrip().startswith("#"):
-                opts = line == "{"
-                if opts:
-                    lines += [line, "\tauto_https off"]
+        failed = []
+        for _attempt in range(2):
+            # Global options get `auto_https off`; every site address becomes a loopback http one; the
+            # site's root is the planted tree.
+            lines, port, n_sites, opts = [], free_port(), 0, None
+            for line in text.splitlines():
+                if opts is None and line.strip() and not line.lstrip().startswith("#"):
+                    opts = line == "{"
+                    if opts:
+                        lines += [line, "\tauto_https off"]
+                        continue
+                if re.match(r"^[^\s#{}][^{]*\{$", line):
+                    # The first site that is not the port-80 redirect block serves the files; every
+                    # other site (that block included, THREATS TLS-9) gets a port of its own.
+                    main = n_sites == 0 and not line.startswith("http://")
+                    lines.append(f"http://127.0.0.1:{port if main else free_port()} {{")
+                    n_sites += main
                     continue
-            if re.match(r"^[^\s#{}][^{]*\{$", line):
-                # The first site that is not the port-80 redirect block serves the files; every
-                # other site (that block included, THREATS TLS-9) gets a port of its own.
-                main = n_sites == 0 and not line.startswith("http://")
-                lines.append(f"http://127.0.0.1:{port if main else free_port()} {{")
-                n_sites += main
-                continue
-            lines.append(re.sub(r"^(\s*root \* ).*$", lambda m: m.group(1) + www, line))
-        if not opts or n_sites == 0:
-            return ["the Caddyfile does not start with a global options block, or has no site"]
-        conf = os.path.join(tmp, "Caddyfile")
-        with open(conf, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(tmp, "cfg"), XDG_DATA_HOME=os.path.join(tmp, "data"), HOME=tmp)
-        log = open(os.path.join(tmp, "caddy.log"), "w")
-        proc = subprocess.Popen([caddy, "run", "--config", conf, "--adapter", "caddyfile"], env=env, stdout=log, stderr=subprocess.STDOUT)
-        base = f"http://127.0.0.1:{port}"
-        try:
-            for _ in range(100):
-                if proc.poll() is not None:
-                    break
-                try:
-                    socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                    break
-                except OSError:
-                    time.sleep(0.1)
-            if proc.poll() is not None:
-                log.close()
-                return ["caddy did not start: " + open(os.path.join(tmp, "caddy.log")).read()[-800:]]
-            return check(base, [
-                ("/", 200, site),
-                ("/app/immutable/chunks/a.js", 200, site),
-                ("/v1/nothing", 404, site),
-                ("/app/immutable/workers/w.worker-x.js", 200, worker),
-                ("/app/immutable/workers/assets/v_bg-x.wasm", 200, worker),
-            ])
-        finally:
-            proc.terminate()
+                lines.append(re.sub(r"^(\s*root \* ).*$", lambda m: m.group(1) + www, line))
+            if not opts or n_sites == 0:
+                return ["the Caddyfile does not start with a global options block, or has no site"]
+            conf = os.path.join(tmp, "Caddyfile")
+            with open(conf, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(tmp, "cfg"), XDG_DATA_HOME=os.path.join(tmp, "data"), HOME=tmp)
+            log = open(os.path.join(tmp, "caddy.log"), "w")
+            proc = subprocess.Popen([caddy, "run", "--config", conf, "--adapter", "caddyfile"], env=env, stdout=log, stderr=subprocess.STDOUT)
+            base = f"http://127.0.0.1:{port}"
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            log.close()
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                if proc.poll() is not None:
+                    log.close()
+                    # A start that fails once (a port taken between free_port and the bind, a signal;
+                    # gate edb56361, 2026-11-30) is tried once more on fresh ports with its exit code
+                    # kept; a bad Caddyfile fails both times.
+                    failed.append(f"caddy did not start (exit {proc.returncode}): "
+                                  + open(os.path.join(tmp, "caddy.log")).read()[-800:])
+                    if len(failed) < 2:
+                        print(f"check-caddy-headers: {failed[0][:160]}; trying once more", file=sys.stderr)
+                        continue
+                    return failed
+                return check(base, [
+                    ("/", 200, site),
+                    ("/app/immutable/chunks/a.js", 200, site),
+                    ("/v1/nothing", 404, site),
+                    ("/app/immutable/workers/w.worker-x.js", 200, worker),
+                    ("/app/immutable/workers/assets/v_bg-x.wasm", 200, worker),
+                ])
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                log.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
