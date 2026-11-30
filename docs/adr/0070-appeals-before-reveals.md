@@ -1,9 +1,11 @@
 # ADR-0070: An appeal panel votes before the panel below it is revealed (THREATS M6-D5)
 
 ## Status
-Proposed, draft 1 (2026-11-28, docs/hardening-plan.md step 5, second half). Nothing is built.
-**Reviewed the same day: not to be built as written** (section "Review of draft 1"). Until a
-draft 2 answers it, the contract keeps today's order (option 1) and THREATS M6-D5 stays open.
+Withdrawn (2026-11-30): no draft 2. Draft 1 (2026-11-28, docs/hardening-plan.md step 5, second
+half) was reviewed the same day and is not to be built (section "Review of draft 1"). The mainnet
+answer to M6-D5 is the on-chain proof of the rerun (hardening step 7), for the reason in section
+"Why no draft 2". The test network keeps today's order (option 1); THREATS M6-D5 stays open
+until that proof is built. Nothing is built.
 
 ## Context
 
@@ -121,3 +123,27 @@ M6-D5 and it opens new holes:
 check is the on-chain proof of the rerun (hardening step 7, THREATS L29-R1), which needs no panel
 to copy at all; draft 2 is worth its cost only for the claims that proof cannot cover.
 
+## Why no draft 2 (2026-11-30)
+
+The review's direction was that a draft 2 is worth its cost only for the claims the on-chain proof
+of the rerun cannot cover. There are none:
+
+1. **Every claim a panel judges is a recompute.** Only `ProofLevel::Recomputed` claims can be
+   disputed (ADR-0021 item 5); a panel reruns the shard with the settlement's code and reports the
+   root. A machine can check every such claim, so a proof of the rerun covers all of them.
+2. **A proof also ends the reason to copy.** With a proof as the last step that anyone may call,
+   a wrong panel at any level would be overruled by the proof, and its members slashed against the
+   proven root. Copying a lower panel then pays only when that panel was right, which is the
+   honest answer too; a bribed panel is no longer repeated by a lazy one. The same proof would
+   replace the coordinator's `arbitrate` (THREATS M6-D1) and end a bribed last panel's power
+   (L29-R1).
+3. **The inputs are the one gap, for both.** A panel where nobody can fetch the inputs ends in
+   Stands (ADR-0021 item 6), and a proof cannot run without them either; that is the separate
+   availability item of hardening step 7 (R-DA-1, R-DA-3).
+4. **Draft 2's cost.** Items 1 to 4 of the review (committed appeal roots, a penalty for a salt
+   shown early, two-stage reveals, a rerun rule for a top panel against a unanimous one) make the
+   dispute contract larger (23,402 of 24,576 bytes when draft 1 was written) and the cases longer,
+   and still leave copying by an off-chain side channel. Panels stay as the cheap first step under
+   the proof.
+
+Next: ADR-0071, the decision record for the on-chain proof of the rerun (hardening step 7).

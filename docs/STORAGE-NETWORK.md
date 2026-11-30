@@ -374,6 +374,20 @@ Formulas:
 | Close | Closed after epoch 536 (transaction `0x7416da68420db33f5e5ec177324d282c0097c729c128e1399075a10619dfd4f7`): of the 0.03 tONYX deposit 0.028 was paid and 0.002 went back to the payer. Withdrawn: n1 and n5 0.01 each, n2 0.001, n4 0.1932 (its two miss rewards and its checks as the new holder), n3 nothing. `conserved()` true |
 | Limits | For one epoch (24 minutes) the shard had two proving copies while the new holder took it over. One node stopped once; nodes that fail in larger numbers, or a holder that comes back with a lost copy, were not shown live |
 
+### Fifth live run (Base Sepolia, v4, 2026-11-30): the payer's count and the operator's alert, end to end
+| What | Result |
+|---|---|
+| Why | The payer's notice (`onyx-storage copies`, THREATS STOR-GAS-1) and the operator's alert job that runs it every 20 minutes had never seen a deal come up short live |
+| Deal | Deal 3, transaction `0xb241a37f738e1d6e3228ae558f11a47376fa60d161f4a3c9f2493c201d43cb6b`: `aave.realized-price` of `onchain-archive` (1 shard, 106,448 bytes; manifest fingerprint `0x0eb1340e0e6ccf808d90bbc9365094150678f601fe8bea6ae03050a35f6eeb73`), 3 copies, epochs 649 to 659, 0.03 tONYX deposit. Holders n2, n4, n5; no other deal was open, so a stopped holder could miss at most 2 checks an epoch, under the jail limit of 3 |
+| On the way | The first try stopped n4 about 35 s into epoch 650: too late, it had already answered both checks (6 of 6 passed). A node answers in the first minute of an epoch, since the seed must be recorded within 256 blocks (about 51 s) of the epoch's start; a drill stops the holder before the epoch begins |
+| The miss | n4 was stopped from 16:46 to 17:14 UTC, the whole of epoch 652 |
+| Count | `onyx-storage copies --deal 3 --epoch 652`: 4 of 6 paid checks proved, 2 missed, 0 unreported, exit 1 |
+| Reported | Both misses were settled within about 4 minutes of epoch 653, by n3 (not a holder): n4 slashed 0.98 and 0.882 tONYX, n3 paid 0.1862 tONYX (10%); `conserved()` true. n4 answered again in 653 (its miss count back to 0, not jailed) |
+| Alert | The operator's alert job sent one message for deal 3, epoch 652, once that epoch's settle window had closed |
+| Repair | n4 was left out of the shard from epoch 654 and n1 took it over: in 654 n1 was not asked yet and n2 and n5 passed 4 of 4, so `copies` counts 654 short too (two proving copies while the new holder takes over, as in the fourth run); in 655 n1 passed both its checks: 6 of 6 |
+| Close | Closed when epoch 659 began (transaction `0x1f0ffeffd623c360b53a21b28e38be3f5dd6ef0f520ffdee52ec81753066cd0b`): of the 0.03 tONYX deposit 0.028 was paid and 0.002 went back to the payer. Withdrawn: n2 and n5 0.01 each, n1 0.004 (its checks as the new holder), n4 0.004 (its checks before and after the miss), n3 0.1862 (its two miss rewards). `conserved()` true |
+| Found by the way | A deal closed at its end took the misses of its last epoch with it: the node's keeper looked only at open deals (THREATS STORAGE-CLOSE-1, fixed and live the same day) |
+
 ### Last demo run (2026-11-01, local anvil, debug build, epochs of 40 blocks)
 | What | Result |
 |---|---|
