@@ -33,8 +33,10 @@ Commit -> Reveal -> Validate -> Challenge -> Finalized. Phases only move forward
   beacon block. If the seed is not derived within 256 blocks the round rolls over; the seed never
   falls back to zero.
 - Deterrence condition, stated so parameters can be checked: `slash >= reward / p_sample`.
-- Assignment is private per validator (VRF keyed by the validator) so a validator cannot compute
-  which tasks are real and which are canaries (R-CANARY-1).
+- Assignment is public from the seed. Canary reveals are made before the seed is drawn, so the
+  assignment cannot point at them; a canary's fresh address can (R-CANARY-3). A private assignment
+  (a key per validator) was weighed and withdrawn: it does not stop a bribe paid after the public
+  reveal, and costs a signature check per member and round (ADR-0073, R-CANARY-1).
 - Canaries (inspired by Truebit forced errors, RESEARCH.md): the coordinator mixes in tasks with
   known answers, both known-wrong and known-correct, so neither "approve all" nor "reject all"
   survives. Canaries are real bonded reveals, indistinguishable onchain. The coordinator commits to
