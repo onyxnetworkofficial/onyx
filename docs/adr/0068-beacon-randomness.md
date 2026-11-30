@@ -624,7 +624,7 @@ floors (6,000 blocks has no margin, the local chain needs 16, only two chains de
 node's settle loop, `copies`, saving mode and log reads need changes; nothing alerts on the
 chain's own clock lag; several statements did not match.
 
-Draft 8 (2026-11-30, not reviewed yet, not built). Draft 7 with the lag recorded by the delivery
+Draft 8 (2026-11-30, review 9 the same day: core holds, three text gaps; not built). Draft 7 with the lag recorded by the delivery
 itself, not by a later call, and a wider window before misses are settled.
 
 1. **The store** (as draft 7 item 1).
@@ -695,6 +695,69 @@ itself, not by a later call, and a wider window before misses are settled.
 14. **Cost.** An epoch whose window holds a lag has no checks; a chain that lags for good has none.
 
 Before the build: review 9 of this draft.
+
+Review 9 of draft 8 (2026-11-30): the core holds (no false lag on a chain that keeps time; a lag of
+more than 120 s cannot be hidden while the clock is freshened; recording the lag inside `deliver`
+closes review 8's high finding; the void window ends a block before settlement opens; the
+settlement, disputes and panel oracle read only `clock`, `dueTime` and `seedFor`). Not ready on
+three medium points: the answers were left off the fast timer (they run after the log snapshot,
+then up to 300 s of fetching and a 60 s sleep: about 375 s between two looks), so a squeezed answer
+window after a stall needs a catch-up of only about 9 to 12 times, not 36; moving settlement to e+2
+"for `SETTLE_EPOCHS` epochs" leaves every rule that adds `SETTLE_EPOCHS` (bond return, the report's
+log range, the settled flags, `copies`, the CLI) off by one; and the attacker's choice in residual
+(a) is larger (it also picks the anchor block during the honest nodes' reaction time: about 32
+rounds at k = 7, 100 at k = 49). Low: the lag scan had no bound; rules 4 and 5 side by side, the
+local dev store (no `deliver`) and the seed steps' gas were left out; the costs of a later
+settlement and of a sequencer that voids epochs by short stalls were not stated; six statements did
+not match. It also found a gap in the live node, fixed in code: the keeper skipped closed deals,
+so a deal closed at its end took its last epoch's misses with it (THREATS STORAGE-CLOSE-1).
+
+Draft 9 (2026-11-30, not reviewed yet, not built). Draft 8 with these changes:
+
+1. **Answers on the fast timer.** The seed steps (anchor, deliver, record) and the answers run on
+   one timer of at most 60 s, every 5 s while the keeper's `chainLagSecs` is above 60, from the
+   last good snapshot, apart from fetching. Residual (b) then needs either the first fresh delivery
+   to land after e+1 has ended, or a catch-up that leaves no lag of 60 s (`(k-1) x t_d >= S - 60`,
+   for a stall of S seconds and a first delivery t_d seconds after the resume) while the node's
+   answer was not yet sent; with answers every 5 s during a lag the second needs k of about 9 to 12
+   with the answer still unsent after the resume, which the 5 s timer leaves to the first seconds.
+2. **Deliver the anchored round as soon as the relays serve it**, not when the chain's clock
+   reaches it. A stale anchor's round is due 300 s after the anchor's clock, which is at least the
+   block time of the anchor; delivered at its due time in real time, it records a lag unless the
+   chain caught up 240 s since the anchor, which needs k of about 48 at 5 s of reaction. This is
+   what bounds residual (a); the attacker's choice of anchor block (about k x 5 / 3 rounds) then
+   only matters past that pace.
+3. **Settlement window as two constants.** `SETTLE_FROM` = 2 and `SETTLE_EPOCHS` = 3, meaning
+   misses of e are settled in epochs e+2 to e+3; every rule that uses `e + SETTLE_EPOCHS` as "the
+   last epoch that can still be settled" (bond return, the report's log range, the settled flags,
+   `copies`'s default epoch, the CLI's `settle`, `storage-sepolia.sh`) stays right, and the loops
+   run `SETTLE_FROM..=SETTLE_EPOCHS`. The keeper settles closed deals too (STORAGE-CLOSE-1, built
+   for rules 4).
+4. **A bounded scan.** `MERGE_BLOCKS` = 900 (3 minutes at 0.2 s, longer than the keeper's
+   worst gap between two lag deliveries), and `lagShownBetween` finds the first interval ending at
+   or after `fromBlock` by binary search: at most about 12 reads for 4,000 intervals.
+5. **Restored from draft 7:** rules 4 and 5 side by side until the move (`check_version` takes
+   both), `early.rs` learns StorageV5; the local dev store (`OnyxDevBeaconStore`, no `deliver`)
+   gets a `lagShownBetween` that returns false and its own seed step on the local chain; the seed
+   steps' gas (about 300,000 an epoch, plus lost races) goes into the STOR-GAS-1 reserve; the 5 s
+   timers of five nodes and five keepers on one host share one public endpoint, so during a lag
+   they space their reads (one node reads the chain's head and shares it) to stay under its rate
+   limit (STORAGE-S15-4).
+6. **Costs, stated.** Settling from e+2 moves `slashFrom` and `jailedFrom` one epoch later: an
+   offline honest node takes one more epoch of slashes before it is jailed, and a repair starts an
+   epoch later. The sequencer can void any epoch with a stall of about 90 s, so a holder it runs
+   escapes every miss slash (residual (c)).
+7. **Corrections:** a delivery dropped during a stall is replaced only after 5 blocks and 30 s
+   (not "within one pass"); delivering an older round hides a lag of 60 to 120 s from both the
+   keeper and the record, which does not expose an anchor (that needs more than 360 s); the
+   chain-lag alert fires at 120 s while voiding starts at 60 s (an epoch voided by a short lag is
+   seen in `copies`, not paged); besides the sequencer, the node's fee cap, quiet relays and an RPC
+   that refuses sends can delay a delivery (each alerts, BCN-KEEP-2); the epoch budget sums to
+   468 s, so `E >= 1,248 s`; extending a lag interval costs about 5,000 to 7,000 gas, a new one
+   about 22,000 to 44,000.
+
+Before the build: measure Base Sepolia's catch-up pace after its next incident (residuals (a) and
+(b) are sized by it), then review 10 of this draft.
 
 ## Before any code
 

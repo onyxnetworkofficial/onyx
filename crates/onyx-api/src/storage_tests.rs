@@ -1613,6 +1613,32 @@ async fn a_pass_reads_only_new_logs_and_skips_closed_deals() {
     let n = s.chain.1.lock().expect("lock").deal_infos;
     first.snapshot().await.expect("snapshot");
     assert_eq!(s.chain.1.lock().expect("lock").deal_infos, n);
+    // THREATS STORAGE-CLOSE-1: while one of its epochs can still be settled (the deal ends at
+    // 10: epoch 11 settles 9 and 10), the keeper keeps it, from the cache (no new read)...
+    assert_eq!(closed.recently_closed.len(), 1, "closed at epoch 3: kept");
+    s.chain.0.lock().expect("lock").epoch = 11;
+    let late = first.snapshot().await.expect("snapshot");
+    assert_eq!(
+        late.recently_closed
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    assert!(late.deals.is_empty(), "never placed or asked again");
+    // ...and drops it once none can (epoch 12 settles 10 and 11, after its end).
+    s.chain.0.lock().expect("lock").epoch = 12;
+    assert!(first
+        .snapshot()
+        .await
+        .expect("snapshot")
+        .recently_closed
+        .is_empty());
+    assert_eq!(
+        s.chain.1.lock().expect("lock").deal_infos,
+        n,
+        "the closed info is cached"
+    );
     let _ = std::fs::remove_dir_all(&s.publisher.dir);
 }
 

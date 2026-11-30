@@ -313,7 +313,8 @@ struct ChainCache {
     /// A kept block and its hash: the last kept block once a pass read up to
     /// the safe block, and in every save (review STORAGE-RESTART-R1 L1).
     anchor: Option<(u64, Hash32)>,
-    closed: BTreeSet<u64>,
+    /// Closed deals and their final info (a closed deal never reopens).
+    closed: BTreeMap<u64, DealInfo>,
     /// The kept logs came from the log file of this chain id and are not
     /// checked against the chain yet (THREATS STORAGE-RESTART-1, review
     /// STORAGE-RESTART-R1 M2, M3).
@@ -1687,6 +1688,7 @@ impl StorageChain {
         }
         let excl = exclusions_of(all.iter(), &passes)?;
         let mut deals = Vec::new();
+        let mut recently_closed = Vec::new();
         let mut deal_logs = 0u64;
         for l in of(events::DEAL_CREATED) {
             deal_logs += 1;
@@ -1697,32 +1699,51 @@ impl StorageChain {
             );
             let s = |i| text_or_empty(abi::dyn_bytes(&l.data, i).unwrap_or_default());
             // A closed deal never reopens: not asked about again (review STORAGE-R1-8).
-            if self
+            let cached = self
                 .cache
                 .lock()
-                .map(|c| c.closed.contains(&id))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let info = self.deal_info(id).await?;
-            if info.closed {
-                if let Ok(mut c) = self.cache.lock() {
-                    c.closed.insert(id);
+                .ok()
+                .and_then(|c| c.closed.get(&id).cloned());
+            let info = match cached {
+                Some(info) => info,
+                None => {
+                    let info = self.deal_info(id).await?;
+                    if info.closed {
+                        if let Ok(mut c) = self.cache.lock() {
+                            c.closed.insert(id, info.clone());
+                        }
+                    }
+                    info
                 }
-            }
+            };
             // A deal no node can serve (more shards than a manifest may
             // hold, review STORAGE-R1-7) is never placed or asked here.
-            if info.shard_count > onyx_bulk::manifest::MAX_SHARDS || info.closed {
+            if info.shard_count > onyx_bulk::manifest::MAX_SHARDS {
                 continue;
             }
-            deals.push(DealEntry {
+            let entry = DealEntry {
                 id,
                 info,
                 publisher: s(9),
                 dataset: s(10),
                 source_url: s(11),
-            });
+            };
+            if entry.info.closed {
+                // Never placed or asked about again, but the misses of its last epochs can
+                // still be settled (`settleMissed` takes a closed deal): kept for the keeper
+                // while one of its epochs is in the settle window (THREATS STORAGE-CLOSE-1;
+                // anyone may close a deal once it ends, a holder that dropped its data too).
+                if entry
+                    .info
+                    .end_epoch
+                    .saturating_add(onyx_storage::SETTLE_EPOCHS)
+                    > epoch
+                {
+                    recently_closed.push(entry);
+                }
+                continue;
+            }
+            deals.push(entry);
         }
         Ok(Snapshot {
             block: head,
@@ -1731,6 +1752,7 @@ impl StorageChain {
             lists,
             nodes,
             deals,
+            recently_closed,
             excl,
             jailed,
             deal_logs,
@@ -2134,6 +2156,7 @@ impl StorageChain {
             lists,
             nodes,
             deals,
+            recently_closed: Vec::new(),
             excl,
             jailed,
             deal_logs,
@@ -2201,8 +2224,13 @@ pub struct Snapshot {
     pub lists: Vec<(u64, Vec<NodeId>)>,
     /// Every activated node.
     pub nodes: BTreeMap<NodeId, NodeEntry>,
-    /// Every deal.
+    /// Every deal that is not closed.
     pub deals: Vec<DealEntry>,
+    /// Closed deals with an epoch still in the settle window
+    /// (`end_epoch + SETTLE_EPOCHS > epoch`): never placed or asked about, but
+    /// the keeper settles their misses (THREATS STORAGE-CLOSE-1). Empty in a
+    /// view snapshot.
+    pub recently_closed: Vec<DealEntry>,
     /// Exclusions from `Slashed`, `Declined` and passed `Answered` events.
     pub excl: Exclusions,
     /// Jailed nodes.
@@ -3640,9 +3668,12 @@ impl StorageNode {
             if set_hash(&prev) != self.chain.set_hash_at(e - 1).await? {
                 continue;
             }
+            // Closed deals too: a deal closed at its end must not take the misses of its
+            // last epochs with it (THREATS STORAGE-CLOSE-1).
             for d in s
                 .deals
                 .iter()
+                .chain(&s.recently_closed)
                 .filter(|d| d.info.start_epoch <= e && e < d.info.end_epoch)
             {
                 for slot in 0..k {
