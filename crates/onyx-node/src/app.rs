@@ -990,6 +990,35 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
         .transpose()?
         .map(&sender)
         .transpose()?;
+    // THREATS BCN-LAG-1 (ADR-0068 amendment 2): the drand delivery keeper, on its own key, for
+    // the store the manifest pins (its code was checked above). It sends nothing while the
+    // chain keeps time.
+    let _beacon_keeper = match (c.beacon_keeper_key_file.as_deref(), d.beacon_store) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err("ONYX_BEACON_KEEPER_KEY_FILE needs the manifest's beaconStore pin: the store the keeper delivers to".into())
+        }
+        (Some(p), Some((store, _))) => {
+            let relays = onyx_api::beacon_keeper::HttpRelays::new(
+                onyx_coordinator::timelock::DRAND_RELAYS
+                    .iter()
+                    .map(|r| (*r).to_string())
+                    .collect(),
+                onyx_api::storage::HyperGet::new(Duration::from_secs(15)),
+            )?;
+            let k = onyx_api::beacon_keeper::BeaconKeeper::new(
+                sender(read_key_file(p)?)?,
+                store,
+                Arc::new(relays),
+            );
+            eprintln!(
+                "onyx-node: beacon keeper: on for store {} from {}",
+                hx(&store),
+                hx(&k.address())
+            );
+            Some(k.spawn(onyx_api::beacon_keeper::PASS_EVERY))
+        }
+    };
     let prepaid_pass = match (c.prepaid, prepaid_sender) {
         (None, _) => None,
         (Some(_), None) => return Err("ONYX_PREPAID needs the reporter's key".into()),

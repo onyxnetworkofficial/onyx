@@ -294,6 +294,98 @@ Open: epochs in seconds change every block-based rule of `OnyxStorage` (deal end
 windows); a smaller change keeps epochs in blocks and adds only the time of each epoch's start, if
 the contract can record it at the first call of the epoch without giving that caller a choice.
 
+Draft 3 (2026-11-30, not reviewed yet, not built): keep epochs in blocks and fix each epoch's
+round with one anchoring step, so no block-based rule of `OnyxStorage` changes.
+
+1. `anchorSeed(e)`: anyone, once, inside epoch e and within its first `ANCHOR_WINDOW` blocks
+   (an eighth of the epoch: 900 blocks, 3 minutes at 0.2 s, 30 minutes at 2 s). It stores
+   `round(e) = roundAfter(store.clock() + SEED_DELAY - 1)` with `SEED_DELAY` = 300 s, the
+   settlement's margin. No `blockhash`, so no 256-block limit (51 s at 0.2 s).
+2. The caller chooses only when to call inside the window. Each moment names a round due 300 s or
+   more later by the store's clock, whose value nobody knows yet under the assumption of
+   BCN-LAG-1 (somebody delivers a fresh round at least every 300 s while the chain's clock lags).
+   So the choice carries no information, and no caller can name an earlier round.
+3. `recordSeed(e)`: anyone, once the anchored round is delivered, and only while
+   `block.number <= epochStart(e) + epochBlocks - ANSWER_MARGIN` (a quarter of the epoch):
+   `seedOf[e] = store.seedFor(round(e), this, "storage", bytes32(e))`. Too late, the epoch has no
+   seed: no check and no miss (as today when nobody records one), so a late record never
+   slashes a holder for a check it could not answer.
+4. Timing at 0.2 s blocks (epochs of 7,200 blocks, 24 minutes): anchor in the first 3 minutes,
+   the round is due 5 minutes later, record by minute 18; a holder has at least 6 minutes to
+   answer, about 16 when keepers act at once.
+5. Who acts: every node is a keeper (THREATS STOR-GAS-1). A keeper anchors, delivers the round
+   from the public relays checked against the pinned key (`beacon::delivery`, as the validators
+   do, BCN-HOLD-1; about 260,000 gas an epoch) and records. A holder that would like to skip a
+   check cannot stop another keeper; one honest keeper is enough, as today.
+6. Out of scope: registration's second step still reads `blockhash` of the first step's block
+   within 256 blocks (a timing limit for the registering operator only; the registration fee
+   bounds the grinding of node ids).
+7. `RULES_VERSION` 5. The node tells the rules apart by that exact value (item 4 above).
+8. Size: `OnyxStorage` is 23,098 of 24,576 bytes. Two functions and the store calls must fit in
+   about 1,478 bytes, or the seed logic moves to a linked library. Measure before the build.
+
+Review 4 of draft 3 (2026-11-30): not to be built as written. Two medium holes, both when the
+chain's clock lags: (1) nobody delivers a fresh round before the anchor, so with a lag above
+300 s the anchored round is already public; a holder computes the next epoch's seed, declines
+exactly the shards it would be asked for (no notice on a shard it has not passed lately) and
+keeps the ones it dropped; (2) the answer margin counts blocks, which come faster than real time
+during a catch-up, so a late recorder can leave honest holders seconds to answer and then collect
+the reporter's share of their slashes. Lower: the node's pass (seed, answer, settle, then up to
+300 s of fetching, then about 60 s of sleep) can leave 6 minutes between two looks, longer than the
+3-minute anchor window; "a fresh round every 300 s" against a 300 s delay has no margin; the gas is
+about 300,000 an epoch, not 260,000 (that is the gas a delivery must carry), about 6 times today;
+no pin on the store; no minimum epoch length; and seven statements that do not match the code
+(the record must refuse an epoch with no anchored round; `check_version` takes one rules value, so
+a version-5 node stops sending to version 4). It holds that no caller can name an earlier round,
+that a decline in e counts only from e+1, that `settleMissed` asks the same holders as `answer`,
+and that a record after the deadline slashes nobody.
+
+Draft 4 changes, from the review (not reviewed yet, not built):
+
+1. The anchoring call can carry the newest drand round and its signature and delivers it in the
+   same call; a node does so whenever the chain's clock is more than 60 s behind its own.
+2. `recordSeed(e)` refuses while `store.clock() > block.timestamp + 60` (a delivered round shows
+   that the chain lags: no seed, so no check and no miss), and refuses an epoch with no anchored
+   round.
+3. The answer margin is half the epoch; the node runs the seed steps and its answers on their own
+   short timer, apart from fetching.
+4. The assumption is written with a margin: a fresh round at least every `SEED_DELAY - 60` s.
+5. Gas: about 300,000 an epoch for the keepers; the STOR-GAS-1 reserve and top-up are sized for it,
+   and a node in saving mode still delivers and records in an epoch where it is asked.
+6. The constructor refuses a store without code and an epoch shorter than the delay, the delivery
+   and the answer time; the node pins the store's address and code hash (as BCN-STORE-1); the
+   deploy script checks the measured block pace; a forge test moves blocks and time together at
+   0.2 s.
+7. The node supports rules 4 and 5 side by side until the move, and `early.rs` learns StorageV5.
+8. The lasting cost stays: one operator running every keeper can skip epochs that do not suit it
+   (as today; `onyx-storage copies` shows it, and a timer must run it). (Corrected by review 5:
+   the round's value is public at the relays and through `seedFor` before anyone records, so
+   recording first gives no information, only the choice to skip.)
+
+Review 5 of draft 4 (2026-11-30): draft 4 closes the two holes only when somebody delivers a fresh
+round on a timer, in its own transaction, and no item builds that. The contract can prove only a
+lower bound on real time (a delivered round), never an upper bound, so an anchor's safety rests on
+fresh deliveries before the anchor window opens: after a stall a holder can anchor first, without a
+delivery, in the first block of the epoch, naming a round that is already public; a bundled honest
+anchor then reverts with its delivery, and the record opens as soon as the shown lag falls under
+60 s, which during a catch-up takes seconds. `deliver` takes any valid round, so during a lag the
+caller can also choose among the public rounds. Lower: a chain ahead of real time gets no seed
+(liveness only); during a real lag anyone can void an epoch's checks by delivering a fresh round,
+and a chain that lags more than 60 s for good gets no checks; the epoch must be at least 8/3 of
+(300 s + delivery time), about 16 minutes, which the deploy script's pace check guards (the
+constructor counts blocks); and several statements of draft 4 did not match the code (a node in
+saving mode skips the record today; an epoch with a lag needs two deliveries, about 500,000 gas;
+the timing of draft 3 item 4 is stale: record by minute 12, at least 12 minutes to answer).
+
+Draft 5 direction (not written in full, not built): the delivery keeper of BCN-LAG-1 comes first,
+for the settlement and the storage network alike: a node delivers the relays' newest round in its
+own transaction, on its own timer of 60 s or less, whenever that round is more than 60 s ahead of
+the chain's clock and at least every 240 s (BCN-LAG-1's 300 s with a margin), reading "real time"
+from the relays' newest round, not from its system clock. `anchorSeed` delivers before its
+"already anchored" check and returns instead of reverting; the record's lag rule is a detector
+("not yet"), not the fix; a decline made in e-1 counts from e+1, so an attack needs a lag longer
+than an epoch plus 300 s. The storage seed is built after that keeper. (Built 2026-11-30 in the node, off by default: `onyx_api::beacon_keeper`, `ONYX_BEACON_KEEPER_KEY_FILE`; it delivers only while the store's clock lags, so a healthy chain costs no gas.)
+
 ## Before any code
 
 1. Measure the gas of one check on a local chain with the precompiles, with real quicknet rounds.

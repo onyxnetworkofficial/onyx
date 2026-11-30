@@ -1255,3 +1255,31 @@ fn rev1_revenue_forwarders_need_self_settle() {
     m.insert("ONYX_REVENUE_FORWARDERS", "yes");
     assert!(load(&m).is_err());
 }
+
+/// THREATS BCN-LAG-1: the drand delivery keeper is off without its key file, and its key is its
+/// own: never the operator key or the relay key (two senders on one key race for nonces).
+#[test]
+fn bcn_lag_1_the_beacon_keeper_runs_on_its_own_key() {
+    let mut m = base();
+    assert_eq!(load(&m).expect("config").beacon_keeper_key_file, None);
+    m.insert(
+        "ONYX_BEACON_KEEPER_KEY_FILE",
+        "/run/credentials/onyx/beacon-key",
+    );
+    assert_eq!(
+        load(&m).expect("config").beacon_keeper_key_file,
+        Some(PathBuf::from("/run/credentials/onyx/beacon-key"))
+    );
+    m.insert("ONYX_PAYMENTS", "facilitator");
+    m.insert(
+        "ONYX_OPERATOR_KEY_FILE",
+        "/run/credentials/onyx/operator-key",
+    );
+    m.insert(
+        "ONYX_BEACON_KEEPER_KEY_FILE",
+        "/run/credentials/onyx/operator-key",
+    );
+    assert!(load(&m).expect_err("same key").contains("keeper's own key"));
+    m.insert("ONYX_BEACON_KEEPER_KEY_FILE", "  ");
+    assert_eq!(load(&m).expect("config").beacon_keeper_key_file, None);
+}

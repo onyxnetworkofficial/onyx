@@ -154,6 +154,12 @@ pub struct NodeConfig {
     /// `ONYX_PREPAID` naming an `OnyxPrepaidV2` whose `relayer()` is this key's address; the key
     /// must not be the operator key (checked again against the chain's roles at start).
     pub relay_key_file: Option<PathBuf>,
+    /// `ONYX_BEACON_KEEPER_KEY_FILE` (ADR-0068 amendment 2, THREATS BCN-LAG-1): the drand
+    /// delivery keeper's own key (0600 file of 64 hex digits). With it, the node delivers the
+    /// relays' newest drand round to the manifest's pinned beacon store whenever the store's clock
+    /// is more than 60 s behind (`onyx_api::beacon_keeper`). Needs the manifest's `beaconStore`
+    /// pin (checked at start); never the operator or the relay key (nonces would race).
+    pub beacon_keeper_key_file: Option<PathBuf>,
     /// `ONYX_RELAY_FEES` (CL6): the fixed fee of each relayed action, `name=fee,...` in the
     /// asset's smallest unit (default [`DEFAULT_RELAY_FEES`]).
     pub relay_fees: String,
@@ -421,6 +427,16 @@ impl NodeConfig {
         }
         if relay_key_file.is_some() && relay_key_file == operator_key_file {
             return Err("ONYX_RELAY_KEY_FILE must be the relayer's own key, not the operator key (ADR-0056 item 4)".into());
+        }
+        let beacon_keeper_key_file = get("ONYX_BEACON_KEEPER_KEY_FILE")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if beacon_keeper_key_file.is_some()
+            && (beacon_keeper_key_file == operator_key_file
+                || beacon_keeper_key_file == relay_key_file)
+        {
+            return Err("ONYX_BEACON_KEEPER_KEY_FILE must be the keeper's own key, not the operator or the relay key: two senders on one key race for nonces (THREATS BCN-LAG-1)".into());
         }
         let relay_fees = get("ONYX_RELAY_FEES")
             .map(|v| v.trim().to_owned())
@@ -759,6 +775,7 @@ impl NodeConfig {
             prepaid,
             observe,
             relay_key_file,
+            beacon_keeper_key_file,
             relay_fees,
             credits_from_block,
             gate_every,
