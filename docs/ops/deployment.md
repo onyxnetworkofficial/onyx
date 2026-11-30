@@ -856,7 +856,11 @@ sale.
 The live `OnyxReobserve` and `OnyxPanelOracle` above predate THREATS LC16-1 and LC16-2: their
 observer changes are instant and their seats open to any address. The code now delays observer
 changes and gates seats on the settlement's staked validators (ADR-0042 amendment 3 items 7-8);
-the final release redeploys both (and the stakes bound to them).
+the final release redeploys both (and the stakes bound to them). The live `OnyxPanelOracle` also draws from
+`blockhash` of the request's block (`DRAW_WINDOW` 256, read on chain 2026-11-30): 51 seconds at
+0.2 s blocks, and no program draws, so a contested claim there answers void and refunds every
+stake (THREATS PANEL-PACE-1). The code draws from the settlement's drand beacon store instead,
+so the markets redeploy comes after the settlement of the batched redeploy.
 
 The A2 run of 2026-10-14 (settlement `0x4edc6a6329ce71adb7d65fb987b77ed460c85640`, revenue
 `0x904157faf2c709032cdd0a17816ea57c2d6fd7dc`) stays on chain; nothing serves it.

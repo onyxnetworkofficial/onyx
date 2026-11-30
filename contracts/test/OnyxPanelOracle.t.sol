@@ -6,6 +6,9 @@ import {OnyxTestToken} from "../src/OnyxTestToken.sol";
 import {OnyxStakes} from "../src/OnyxStakes.sol";
 import {OnyxReobserve} from "../src/OnyxReobserve.sol";
 import {OnyxPanelOracle} from "../src/OnyxPanelOracle.sol";
+import {OnyxDevBeaconStore} from "../src/OnyxDevBeaconStore.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
+import {OnyxBeacon} from "../src/OnyxBeacon.sol";
 import {
     IStakeToken,
     IOnyxReobserve,
@@ -20,6 +23,7 @@ contract OnyxPanelOracleTest is Test {
     OnyxReobserve internal ro;
     OnyxPanelOracle internal pan;
     OnyxStakes internal stk;
+    OnyxDevBeaconStore internal store;
 
     address internal treasury = address(0x7EA5);
     address internal sub = makeAddr("submitter");
@@ -37,8 +41,9 @@ contract OnyxPanelOracleTest is Test {
         vm.roll(1_000);
         tok = new OnyxTestToken(address(this));
         ro = new OnyxReobserve(0);
+        store = new OnyxDevBeaconStore();
         pan = new OnyxPanelOracle(
-            IStakeToken(address(tok)), treasury, SEAT, 5, 3, 100_000, W, W, NOGATE
+            IStakeToken(address(tok)), treasury, SEAT, 5, 3, 100_000, W, W, NOGATE, _store()
         );
         OnyxStakes.Params memory p = OnyxStakes.Params({
             submitBond: 10e18,
@@ -83,6 +88,18 @@ contract OnyxPanelOracleTest is Test {
         vm.stopPrank();
     }
 
+    function _store() internal view returns (IOnyxBeaconStore) {
+        return IOnyxBeaconStore(address(store));
+    }
+
+    /// Deliver the drand round claim `id`'s draw reads (a local stand-in for a relay's value).
+    function _deliver(uint256 id) internal {
+        uint64 round = pan.beaconRoundOf(id);
+        if (store.randomnessOf(round) == bytes32(0)) {
+            store.set(round, keccak256(abi.encode("drand", round)));
+        }
+    }
+
     function _salt(address who) internal pure returns (bytes32) {
         return keccak256(abi.encode("salt", who));
     }
@@ -112,6 +129,7 @@ contract OnyxPanelOracleTest is Test {
 
     function _drawn(uint256 id) internal returns (address[] memory members) {
         vm.roll(block.number + 1);
+        _deliver(id);
         pan.draw(id);
         (members,,,) = pan.panel(id);
     }
@@ -325,7 +343,8 @@ contract OnyxPanelOracleTest is Test {
     function test_ALapsedBeaconIsVoidNeverReRolled() public {
         uint256 id = _contested();
         (, uint64 anchor,,) = pan.panel(id);
-        vm.roll(uint256(anchor) + 257);
+        _deliver(id);
+        vm.roll(uint256(anchor) + pan.DRAW_WINDOW() + 1);
         pan.draw(id);
         (address[] memory none,,,) = pan.panel(id);
         assertEq(none.length, 0);
@@ -334,6 +353,44 @@ contract OnyxPanelOracleTest is Test {
         pan.draw(id);
         stk.settleFallback(id);
         assertEq(uint8(stk.claim(id).state), uint8(OnyxStakes.State.Void));
+    }
+
+    function test_PANEL_PACE_1_APanelIsDrawableAtFastBlocks() public {
+        // Base Sepolia makes a block every 0.2 s: blocks and time move together, five a second.
+        // The old draw read `blockhash(anchor)`, gone after 256 blocks (51 s there); now the
+        // request names a drand round due 300 s or more later, inside a 4,096-block window.
+        uint256 id = _contested();
+        (, uint64 anchor,,) = pan.panel(id);
+        uint64 due = store.dueTime(pan.beaconRoundOf(id));
+        assertGe(due, uint64(block.timestamp) + pan.PANEL_BEACON_DELAY(), "due 300 s on");
+        // Before the round's value exists the draw waits: it reverts, it does not void.
+        vm.roll(block.number + 1);
+        vm.expectRevert(OnyxDevBeaconStore.NotTheRound.selector);
+        pan.draw(id);
+        assertEq(pan.answerOf(id), 0, "still open");
+        // At the due time, at 0.2 s blocks: past the old 256 blocks, inside the new window.
+        uint256 secs = due - block.timestamp;
+        vm.warp(due);
+        vm.roll(uint256(anchor) + secs * 5 + 1);
+        assertGt(block.number - anchor, 256, "the old window is long gone");
+        assertLe(block.number - anchor, pan.DRAW_WINDOW(), "inside the new one");
+        _deliver(id);
+        pan.draw(id);
+        (address[] memory members,,,) = pan.panel(id);
+        assertEq(members.length, 5, "a full panel");
+    }
+
+    function test_PANEL_PACE_1_TheRoundFollowsTheStoreClock() public {
+        // A chain whose clock lags (THREATS BCN-LAG-1): a delivered round proves real time is
+        // later than `block.timestamp`, and the request names a round 300 s after that.
+        uint64 fresh = OnyxBeacon.roundAfter(uint64(block.timestamp) + 5_000);
+        store.tick(fresh);
+        uint256 id = _contested();
+        assertGe(
+            store.dueTime(pan.beaconRoundOf(id)),
+            store.dueTime(fresh) + pan.PANEL_BEACON_DELAY(),
+            "300 s after the store's clock, not the chain's"
+        );
     }
 
     function test_SeatsJoinedAtOrAfterTheAnchorAreNotEligible() public {
@@ -355,6 +412,7 @@ contract OnyxPanelOracleTest is Test {
             pan.join();
         }
         vm.roll(block.number + 1);
+        _deliver(id);
         pan.draw(id);
         assertEq(pan.answerOf(id), 3, "late seats do not fill the panel");
     }
@@ -362,8 +420,7 @@ contract OnyxPanelOracleTest is Test {
     function test_TheDrawIsTheSmallestKeysInOrder() public {
         uint256 id = _contested();
         address[] memory p = _drawn(id);
-        (, uint64 anchor,,) = pan.panel(id);
-        bytes32 beacon = blockhash(anchor);
+        bytes32 beacon = store.seedFor(pan.beaconRoundOf(id), address(pan), "panel", bytes32(id));
         // Every drawn key is below every undrawn key, and keys are in order.
         bytes32 maxDrawn;
         for (uint256 i = 0; i < p.length; i++) {
@@ -393,16 +450,19 @@ contract OnyxPanelOracleTest is Test {
     function test_BadParamsAndWrongChainAreRefused() public {
         IStakeToken t = IStakeToken(address(tok));
         vm.expectRevert(OnyxPanelOracle.BadParams.selector);
-        new OnyxPanelOracle(t, treasury, SEAT, 4, 2, 0, W, W, NOGATE); // 2 of 4 is no majority
+        new OnyxPanelOracle(t, treasury, SEAT, 4, 2, 0, W, W, NOGATE, _store()); // 2 of 4 is no majority
         vm.expectRevert(OnyxPanelOracle.BadParams.selector);
-        new OnyxPanelOracle(t, treasury, SEAT, 5, 6, 0, W, W, NOGATE);
+        new OnyxPanelOracle(t, treasury, SEAT, 5, 6, 0, W, W, NOGATE, _store());
         vm.expectRevert(OnyxPanelOracle.BadParams.selector);
-        new OnyxPanelOracle(t, treasury, 0, 5, 3, 0, W, W, NOGATE);
+        new OnyxPanelOracle(t, treasury, 0, 5, 3, 0, W, W, NOGATE, _store());
         vm.expectRevert(OnyxPanelOracle.BadParams.selector);
-        new OnyxPanelOracle(t, treasury, SEAT, 5, 3, 1_000_001, W, W, NOGATE);
+        new OnyxPanelOracle(t, treasury, SEAT, 5, 3, 1_000_001, W, W, NOGATE, _store());
+        // THREATS PANEL-PACE-1: no draw without a beacon store.
+        vm.expectRevert(OnyxPanelOracle.BadParams.selector);
+        new OnyxPanelOracle(t, treasury, SEAT, 5, 3, 0, W, W, NOGATE, IOnyxBeaconStore(address(0)));
         vm.chainId(8453);
         vm.expectRevert(abi.encodeWithSelector(OnyxPanelOracle.WrongChain.selector, 8453));
-        new OnyxPanelOracle(t, treasury, SEAT, 5, 3, 0, W, W, NOGATE);
+        new OnyxPanelOracle(t, treasury, SEAT, 5, 3, 0, W, W, NOGATE, _store());
     }
 
     function test_SeatsAreOnePerAddressAndCapped() public {
@@ -485,6 +545,7 @@ contract SetValidators is IOnyxValidatorSet {
 contract OnyxPanelGateTest is Test {
     OnyxTestToken internal tok;
     OnyxPanelOracle internal pan;
+    OnyxDevBeaconStore internal store;
     OnyxStakes internal stk;
     SetValidators internal vs;
     address internal sub = makeAddr("submitter");
@@ -500,8 +561,18 @@ contract OnyxPanelGateTest is Test {
         tok = new OnyxTestToken(address(this));
         vs = new SetValidators();
         OnyxReobserve ro = new OnyxReobserve(0);
+        store = new OnyxDevBeaconStore();
         pan = new OnyxPanelOracle(
-            IStakeToken(address(tok)), address(0x7EA5), SEAT, 5, 3, 100_000, W, W, vs
+            IStakeToken(address(tok)),
+            address(0x7EA5),
+            SEAT,
+            5,
+            3,
+            100_000,
+            W,
+            W,
+            vs,
+            IOnyxBeaconStore(address(store))
         );
         OnyxStakes.Params memory p = OnyxStakes.Params({
             submitBond: 10e18,
@@ -577,6 +648,7 @@ contract OnyxPanelGateTest is Test {
         vm.warp(stk.claim(id).revealClose);
         stk.resolve(id);
         vm.roll(block.number + 1);
+        store.set(pan.beaconRoundOf(id), keccak256("drand"));
         pan.draw(id);
         (address[] memory members,,,) = pan.panel(id);
         assertEq(members.length, 5, "the five staying validators");

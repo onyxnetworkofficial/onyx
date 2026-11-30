@@ -7,6 +7,9 @@
 #       Deploys tONYX, OnyxReobserve, OnyxPanelOracle, OnyxStakes, OnyxObservedFacts and OnyxFutures
 #       next to the registry named in <export dir>/deployment.json and writes
 #       <export dir>/markets.json (refused when it exists).
+#       The panel draws from the settlement's drand beacon store (ADR-0068, THREATS
+#       PANEL-PACE-1): the registry's settlement must have one (`beacon()`), so a new markets
+#       deploy comes after the settlement of the batched redeploy.
 #   scripts/markets-sepolia.sh market <export dir> open|bet|settle|void|status|underwrite [flags]
 #       Runs the Treasury market tool (adapters/source-fiscaldata/examples/market.rs) on that file:
 #       open --record-date D --edges E1[,E2] --close T --observable T --resolve-by T

@@ -3,6 +3,8 @@ pragma solidity ^0.8.24;
 
 import {IStakeToken, IOnyxFallbackOracle, IOnyxValidatorSet} from "./IOnyxMarkets.sol";
 import {OnyxStakes} from "./OnyxStakes.sol";
+import {IOnyxBeaconStore} from "./OnyxBeaconStore.sol";
+import {OnyxBeacon} from "./OnyxBeacon.sol";
 
 /// @title OnyxPanelOracle
 /// @notice TESTNET ONLY. The drawn-panel fallback oracle (ROADMAP S3b, ADR-0042 amendment 1). It
@@ -16,11 +18,16 @@ import {OnyxStakes} from "./OnyxStakes.sol";
 ///   validator left the set (unbonding, evicted) is never drawn: one funded actor cannot fill the
 ///   panel with fresh addresses, since each seat costs a validator bond in a token no single key
 ///   mints and the set is capped (it must outbid the members it evicts).
-/// - Draw: from `blockhash(anchor)`, the block of the request, as `OnyxDisputes` (ADR-0021): the
-///   `panelSize` eligible seats with the smallest `panelKey`. Eligible: seats that joined before
-///   the anchor block (so nobody picks an address after seeing the beacon), never the claim's
-///   submitter or anyone with a stake on the claim (`OnyxStakes.stakes`). A beacon older than
-///   256 blocks, or too few eligible seats, answers void: a lapsed draw is never re-rolled.
+/// - Draw: from the drand round the request names in the beacon store (ADR-0068, as the dispute
+///   panels of `OnyxDisputes`): the first round due `PANEL_BEACON_DELAY` seconds or more after
+///   the request by the store's clock, bound to this contract and the claim (`seedFor`). The
+///   `panelSize` eligible seats with the smallest `panelKey` sit. Eligible: seats that joined
+///   before the request's block (so nobody picks an address after seeing the value), never the
+///   claim's submitter or anyone with a stake on the claim (`OnyxStakes.stakes`). Anyone draws
+///   once somebody delivered the round; no draw within `DRAW_WINDOW` blocks of the request, or
+///   too few eligible seats, answers void: a lapsed draw is never re-rolled. (Until 2026-11-30 the
+///   draw read `blockhash(anchor)`, which lasts 256 blocks: 51 seconds on Base Sepolia's 0.2 s
+///   blocks, so no panel could be drawn there in practice; THREATS PANEL-PACE-1.)
 /// - Votes: commit before `commitClose`, reveal before `revealClose`. A drawn seat that does not
 ///   reveal loses `noShowPpm` of its bond to the treasury and loses its seat; the rest is
 ///   refundable. A minority vote is not slashed (no herding pressure).
@@ -31,8 +38,13 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
     uint256 internal constant ANVIL = 31_337;
     uint256 internal constant BASE_SEPOLIA = 84_532;
     uint256 internal constant PPM = 1_000_000;
-    /// `blockhash` covers only the 256 most recent blocks.
-    uint256 public constant DRAW_WINDOW = 256;
+    /// Blocks after the request within which the panel can be drawn: the dispute game's window
+    /// (`OnyxRound.DRAW_WINDOW`, about 819 s at 0.2 s blocks, 2.3 hours at 2 s).
+    uint256 public constant DRAW_WINDOW = 4_096;
+    /// The drand round a request names is due this many seconds or more after it, by the store's
+    /// clock: the settlement's reveal margin (`OnyxRound.BEACON_MARGIN`), so the clock-lag limit
+    /// (THREATS BCN-LAG-1) is the same; about 1,500 blocks at 0.2 s, inside `DRAW_WINDOW`.
+    uint64 public constant PANEL_BEACON_DELAY = 300;
     /// Most seats: the draw reads every seat once.
     uint256 public constant MAX_SEATS = 256;
     uint8 public constant VOID = 3;
@@ -60,7 +72,7 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
 
     event Joined(address indexed who);
     event Left(address indexed who);
-    event Asked(uint256 indexed claimId, uint64 anchor);
+    event Asked(uint256 indexed claimId, uint64 anchor, uint64 beaconRound);
     event PanelDrawn(
         uint256 indexed claimId, address[] members, uint64 commitClose, uint64 revealClose
     );
@@ -72,6 +84,8 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
     struct Case {
         bool asked;
         uint64 anchor;
+        /// The drand round the draw reads (`PANEL_BEACON_DELAY` seconds or more after the request).
+        uint64 beaconRound;
         uint64 commitClose;
         uint64 revealClose;
         uint8 answer;
@@ -96,6 +110,8 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
     OnyxStakes public stakes;
     /// The validator set seats must belong to; zero for open seats (local tests only).
     IOnyxValidatorSet public immutable gate;
+    /// The beacon store the draw reads (ADR-0068): `OnyxBeaconStore` on a real network.
+    IOnyxBeaconStore public immutable beacon;
 
     address[] internal _seats;
     mapping(address => uint256) internal _seatIndex; // index + 1; 0 = no seat
@@ -119,7 +135,8 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         uint32 noShowPpm_,
         uint64 commitWindow_,
         uint64 revealWindow_,
-        IOnyxValidatorSet gate_
+        IOnyxValidatorSet gate_,
+        IOnyxBeaconStore beacon_
     ) {
         if (block.chainid != ANVIL && block.chainid != BASE_SEPOLIA) {
             revert WrongChain(block.chainid);
@@ -127,9 +144,10 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         // A strict majority of an odd-or-even panel, so two answers can never both win.
         if (
             address(token_) == address(0) || treasury_ == address(0) || seatBond_ == 0
-                || panelSize_ == 0 || panelSize_ > 31 || majority_ * 2 <= panelSize_
-                || majority_ > panelSize_ || noShowPpm_ > PPM || commitWindow_ < 60
-                || revealWindow_ < 60 || commitWindow_ > 30 days || revealWindow_ > 30 days
+                || address(beacon_) == address(0) || panelSize_ == 0 || panelSize_ > 31
+                || majority_ * 2 <= panelSize_ || majority_ > panelSize_ || noShowPpm_ > PPM
+                || commitWindow_ < 60 || revealWindow_ < 60 || commitWindow_ > 30 days
+                || revealWindow_ > 30 days
         ) revert BadParams();
         token = token_;
         owner = msg.sender;
@@ -141,6 +159,7 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         commitWindow = commitWindow_;
         revealWindow = revealWindow_;
         gate = gate_;
+        beacon = beacon_;
     }
 
     modifier nonReentrant() {
@@ -234,7 +253,13 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         if (c.asked) revert WrongPhase();
         c.asked = true;
         c.anchor = uint64(block.number);
-        emit Asked(claimId, c.anchor);
+        c.beaconRound = OnyxBeacon.roundAfter(beacon.clock() + PANEL_BEACON_DELAY - 1);
+        emit Asked(claimId, c.anchor, c.beaconRound);
+    }
+
+    /// The drand round claim `claimId`'s draw reads (0: not asked).
+    function beaconRoundOf(uint256 claimId) external view returns (uint64) {
+        return _cases[claimId].beaconRound;
     }
 
     /// Sort key of a seat for a claim's draw (smallest keys are drawn).
@@ -242,8 +267,9 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         return keccak256(abi.encodePacked("onyx-fallback-panel-v1", claimId, beacon, seat));
     }
 
-    /// @notice Draw the claim's panel (anyone, from the block after the request, within
-    /// `DRAW_WINDOW` blocks). A lapsed beacon or too few eligible seats answer void.
+    /// @notice Draw the claim's panel (anyone, once its drand round is delivered, within
+    /// `DRAW_WINDOW` blocks of the request). Reverts while the round is not delivered; a lapsed
+    /// window or too few eligible seats answer void.
     function draw(uint256 claimId) external {
         Case storage c = _cases[claimId];
         if (!c.asked) revert NotAsked();
@@ -252,7 +278,10 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
         }
         address[] memory chosen;
         if (block.number - c.anchor <= DRAW_WINDOW) {
-            chosen = _choose(claimId, c.anchor, blockhash(c.anchor));
+            // Reverts until the round is delivered: one value per round, so the caller chooses
+            // nothing; bound to this contract and the claim.
+            bytes32 seed = beacon.seedFor(c.beaconRound, address(this), "panel", bytes32(claimId));
+            chosen = _choose(claimId, c.anchor, seed);
         }
         if (chosen.length < panelSize) {
             c.answer = VOID;
@@ -271,7 +300,7 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
 
     /// The `panelSize` eligible seats with the smallest keys, or fewer when not enough are
     /// eligible. Eligible: seated before `anchor`, not the claim's submitter, no stake on it.
-    function _choose(uint256 claimId, uint64 anchor, bytes32 beacon)
+    function _choose(uint256 claimId, uint64 anchor, bytes32 seed)
         internal
         view
         returns (address[] memory)
@@ -286,7 +315,7 @@ contract OnyxPanelOracle is IOnyxFallbackOracle {
             if (s == submitter || joinedAt[s] >= anchor || !isValidator(s)) continue;
             (uint128 staked,,,) = stakes.stakes(claimId, s);
             if (staked != 0) continue;
-            bytes32 key = panelKey(claimId, beacon, s);
+            bytes32 key = panelKey(claimId, seed, s);
             if (n == k && key >= keys[k - 1]) continue;
             // Insert in key order (k is at most 31).
             uint256 j = n < k ? n++ : k - 1;

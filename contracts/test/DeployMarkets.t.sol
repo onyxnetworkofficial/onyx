@@ -13,10 +13,12 @@ contract DeployMarketsTest is Test {
     OnyxRegistry internal reg = OnyxRegistry(address(0x5E6));
 
     address internal ledger = address(0x5E77);
+    address internal store = address(0xBEAC);
 
     function setUp() public {
         d = new DeployMarkets();
         vm.mockCall(address(reg), abi.encodeWithSignature("ledger()"), abi.encode(ledger));
+        vm.mockCall(ledger, abi.encodeWithSignature("beacon()"), abi.encode(store));
     }
 
     function test_DeploysEveryContractWired() public {
@@ -41,6 +43,15 @@ contract DeployMarketsTest is Test {
         OnyxStakes.Params memory sp = m.stakes.params(0);
         assertGt(m.reobserve.changeDelay(), sp.commitWindow + sp.revealWindow, "above a task");
         assertEq(address(m.panel.gate()), ledger, "seats from the settlement's validators");
+        // THREATS PANEL-PACE-1: the panel draws from the settlement's beacon store, and the
+        // stakes' fallback window holds the round's delay, the draw window and both votes.
+        assertEq(address(m.panel.beacon()), store, "the panel reads the settlement's store");
+        assertGt(
+            sp.fallbackWindow,
+            uint256(m.panel.PANEL_BEACON_DELAY()) + m.panel.DRAW_WINDOW() * 2
+                + m.panel.commitWindow() + m.panel.revealWindow(),
+            "the fallback outlasts a draw at 2 s blocks and both votes"
+        );
         assertEq(address(m.futures.guard()), address(m.facts), "the futures are guarded");
     }
 

@@ -9,6 +9,7 @@ import {OnyxStakes} from "../src/OnyxStakes.sol";
 import {OnyxFutures} from "../src/OnyxFutures.sol";
 import {OnyxObservedFacts} from "../src/OnyxObservedFacts.sol";
 import {OnyxRegistry} from "../src/OnyxRegistry.sol";
+import {IOnyxBeaconStore} from "../src/OnyxBeaconStore.sol";
 import {
     IStakeToken,
     IOnyxFacts,
@@ -25,6 +26,12 @@ import {
 /// key is read from the environment at run time (BASE_SEPOLIA_PRIVATE_KEY) and never logged; the
 /// deployer mints tONYX, owns the futures and lists the facts markets settle from (testnet only).
 /// Inputs: ONYX_REGISTRY (required). Every economic number is a placeholder (ADR-0042 item 10).
+/// The panel draws from the beacon store of the registry's settlement (ADR-0068, THREATS
+/// PANEL-PACE-1), so the settlement must be one that has a store.
+interface ILedgerBeacon {
+    function beacon() external view returns (IOnyxBeaconStore);
+}
+
 contract DeployMarkets is Script {
     uint256 internal constant BASE_SEPOLIA = 84_532;
     uint256 internal constant ANVIL = 31_337;
@@ -87,7 +94,8 @@ contract DeployMarkets is Script {
             NO_SHOW_PPM,
             PANEL_WINDOW,
             PANEL_WINDOW,
-            IOnyxValidatorSet(address(registry.ledger()))
+            IOnyxValidatorSet(address(registry.ledger())),
+            ILedgerBeacon(address(registry.ledger())).beacon()
         );
         m.stakes = new OnyxStakes(
             IStakeToken(address(m.token)),

@@ -227,8 +227,12 @@ undrawable. `windows_fit` now takes milliseconds a block and the driver measures
 (the last 1,000 blocks) before it opens a round (THREATS BCN-PACE-1). A test plays a dispute at
 0.2 s blocks with time and blocks moving together (`test_ADR0068_APanelIsDrawableAtFastBlocks`).
 
-Still to move to the store: the storage epoch seed (`OnyxStorage`, `blockhash(start(e))`) and the
-level-2 claim panels (`OnyxPanelOracle`, `blockhash(anchor)`).
+Still to move to the store: the storage epoch seed (`OnyxStorage`, `blockhash(start(e))`). The
+level-2 claim panels (`OnyxPanelOracle`) moved on 2026-11-30 (built, not deployed; THREATS
+PANEL-PACE-1): their `blockhash(anchor)` lasted 256 blocks, 51 s on Base Sepolia, so the live
+panel could not be drawn in practice. A request now names the first round due 300 s or more after
+it by the store's clock, and anyone draws within 4,096 blocks once the round is delivered, as the
+dispute panels do.
 
 ## Amendment 2: the store is also a clock (2026-11-28, built, not deployed; THREATS BCN-LAG-1)
 
