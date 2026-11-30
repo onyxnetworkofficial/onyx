@@ -2,6 +2,7 @@
   "about": "GET /v1/health of a storage node (THREATS OBS-STORAGE-1, review OBS-STORAGE-R1): `ok` after a good tick at 1060, `running` at 2000 while the tick begun at 1120 never returns. Written by onyx-api::storage::tests::obs_storage_r1_health_matches_the_shared_golden (ONYX_BLESS=1), read by scripts/health-watch-tests.py.",
   "ok": {
     "acceptingPayments": false,
+    "beaconKeeper": null,
     "chainId": null,
     "contract": null,
     "contributorPass": false,
@@ -69,6 +70,7 @@
   },
   "running": {
     "acceptingPayments": false,
+    "beaconKeeper": null,
     "chainId": null,
     "contract": null,
     "contributorPass": false,

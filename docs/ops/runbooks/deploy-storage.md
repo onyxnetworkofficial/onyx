@@ -235,7 +235,8 @@ to run if its target were below the bond, and fails if a node is still short aft
 - `onyx-storage epoch --rpc $RPC --contract <v4> --from-block <deploy block> --epoch <E>` for each
   of the three epochs, once it has ended: 6 checks (2 a deal, 3 copies), all passed, nothing
   slashed.
-- `scripts/storage-sepolia.sh copies`: once a day while a deal runs. For each recorded deal it
+- `scripts/storage-sepolia.sh copies`: every epoch while a deal runs (a few reads a deal: the
+  challenges and one `slotStatus` each, no log scan, about 2 s). For each recorded deal it
   reads the newest epoch whose settle window is over and ends in `ok`, or `SHORT` when fewer of
   the checks the deal paid for proved (a node out of gas, a miss nobody reported, a holder out of
   its shard), or `READ FAILED`; both exit 1 (THREATS STOR-GAS-1). A `SHORT` line: read that

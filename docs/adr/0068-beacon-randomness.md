@@ -377,7 +377,7 @@ constructor counts blocks); and several statements of draft 4 did not match the 
 saving mode skips the record today; an epoch with a lag needs two deliveries, about 500,000 gas;
 the timing of draft 3 item 4 is stale: record by minute 12, at least 12 minutes to answer).
 
-Draft 5 direction (not written in full, not built): the delivery keeper of BCN-LAG-1 comes first,
+Draft 5 direction (superseded by draft 5 below; its fixed 240 s delivery and bundled delivery were dropped): the delivery keeper of BCN-LAG-1 comes first,
 for the settlement and the storage network alike: a node delivers the relays' newest round in its
 own transaction, on its own timer of 60 s or less, whenever that round is more than 60 s ahead of
 the chain's clock and at least every 240 s (BCN-LAG-1's 300 s with a margin), reading "real time"
@@ -385,6 +385,316 @@ from the relays' newest round, not from its system clock. `anchorSeed` delivers 
 "already anchored" check and returns instead of reverting; the record's lag rule is a detector
 ("not yet"), not the fix; a decline made in e-1 counts from e+1, so an attack needs a lag longer
 than an epoch plus 300 s. The storage seed is built after that keeper. (Built 2026-11-30 in the node, off by default: `onyx_api::beacon_keeper`, `ONYX_BEACON_KEEPER_KEY_FILE`; it delivers only while the store's clock lags, so a healthy chain costs no gas.)
+
+Draft 5 (2026-11-30, not reviewed yet, not built). Rules version 5 of `OnyxStorage`; epochs stay in
+blocks; every block-based rule stays as it is except the decline in item 6.
+
+1. The store: the constructor takes the beacon store and refuses an address without code; the node
+   pins its address and code hash (as BCN-STORE-1) and refuses another.
+2. The keeper (built, `onyx_api::beacon_keeper`): every 30 s it reads the relays' newest verified
+   round and, whenever the store's clock is more than 60 s behind it, delivers that round in its own
+   transaction. "Real time" is the relays' newest round. While the keeper runs, the store's clock is
+   never more than about 90 s behind real time; while the chain keeps time it sends nothing (no
+   fixed "every 240 s" delivery: the lag test every 30 s gives the same bound without its gas).
+   Every storage node runs it next to its seed steps.
+3. `anchorSeed(e)`: anyone, once, inside epoch e and within its first eighth (`epochBlocks / 8`).
+   It stores `round(e) = roundAfter(store.clock() + SEED_DELAY - 1)`, `SEED_DELAY` = 300 s. It
+   delivers nothing (a bundled delivery let a front-runner make the honest call revert, review 5).
+4. Delivery of the anchored round: once `round(e)` is due, a node delivers it if the store lacks it
+   (about 200,000 gas); the relays serve it to anyone, so any node can.
+5. `recordSeed(e)`: anyone, once; refused with no anchored round, before `round(e)` is delivered,
+   after `epochStart(e) + epochBlocks / 2`, and while `store.clock() > block.timestamp + 60` (the
+   chain lags: "not yet", a detector, not the defence; the keeper of item 2 is the defence).
+   `seedOf[e] = store.seedFor(round(e), this, "storage", bytes32(e))`. No seed, no check, no miss.
+6. Declines: a decline sent in epoch e counts from e+2 (today e+1), so learning a seed early needs a
+   lag longer than an epoch plus 300 s, which the keeper of item 2 never leaves.
+7. Epoch length: the constructor refuses fewer than 4,500 blocks (15 minutes at 0.2 s); the deploy
+   script measures the chain's pace and refuses an epoch shorter than 8/3 x (300 s + delivery),
+   about 15 minutes, since the anchor window, the delay and the record window must fit in half an
+   epoch. A forge test moves blocks and time together at 0.2 s.
+8. Node timing: the seed steps (anchor, deliver, record) and the answers run on their own timer of
+   at most 60 s, apart from fetching. A node in saving mode does not act; the others do.
+9. Gas a healthy epoch: anchor about 50,000, delivery about 200,000, record about 50,000, plus
+   reverted races; the STOR-GAS-1 reserve and top-up are sized for it. During a lag, about one
+   keeper delivery a minute.
+10. The node accepts rules 4 and 5 side by side until the move; `early.rs` learns StorageV5.
+11. Lasting cost (as today): one operator running every keeper can skip epochs that do not suit it;
+    `onyx-storage copies` and the operator's alert job show it.
+12. Size: `OnyxStorage` is 23,098 of 24,576 bytes; measure, and move the seed steps to a linked
+    library if they do not fit.
+
+Review 6 of draft 5 (2026-11-30): not ready. High: item 6 reopens STORAGE-16. A deal starts two
+epochs after it is made; a node that cannot fetch data a publisher withholds may decline only in
+the next epoch, and with "from e+2" it is still asked in the deal's first epoch, misses, and the
+publisher collects the reporter's share of its slashes until it is jailed (the same for holders
+after a node-list change and for replacements after a decline). Medium: the defence rests on a
+keeper the code does not require: it is off by default, its key is outside the gas reserve, the
+top-up and the gas alert, nothing shows it on `/v1/health`, nothing ties `OnyxStorage`'s store to
+the manifest's, and without a fixed delivery a dead keeper is invisible on a healthy chain. Its
+"about 90 s" bound is the best case: four relays one after another at 15 s each, up to 120 s for a
+receipt and no fee bump make about 270 s the worst case. Lower: after a stall of 300 s or more, an
+anchor made before the keeper's first delivery names a public round and its caller can choose
+among several (STORAGE-7's grinding for one epoch; no on-chain fix, since the contract learns only
+lower bounds on real time); a stall after the record still shortens the answer window (as today);
+the 4,500-block floor must exempt the local chain's 40-block rehearsal epochs.
+
+Draft 6 direction (written in full as draft 6 below): draft 5 without item 6 (declines keep e+1),
+and the keeper made a condition: a rules-5 storage node refuses to start unless the keeper runs and
+`OnyxStorage`'s store is the manifest's; the keeper's last pass, newest round and key balance on
+`/v1/health` and in the alert job; its key in the gas reserve and top-up; relays asked in parallel
+with a short timeout, a delivery broadcast without waiting for its receipt and replaced with a
+higher fee when stuck. The residual after a long stall is written in STORAGE-7.
+
+Draft 6 (2026-11-30, failed review 7 the same day, not built). Rules version 5 of `OnyxStorage`; epochs stay in
+blocks; no block-based rule changes. Against draft 5: declines keep e+1, the anchor is the highest
+store clock seen in a short window (so an honest node can raise a holder's early anchor, and
+nobody can lower it), and the keeper is a condition of a rules-5 node, not an option.
+
+1. **The store.** The constructor takes the beacon store and refuses an address without code;
+   `beacon()` returns it. A rules-5 node refuses to start unless `OnyxStorage.beacon()` equals the
+   manifest's `beaconStore` pin, address and code hash (as BCN-STORE-1).
+2. **The keeper is required.** A rules-5 storage node refuses to start without
+   `ONYX_BEACON_KEEPER_KEY_FILE`. The keeper's key is a second key of the node (on the node's own
+   key it would race the node's nonces; the config already refuses that).
+   `storage-sepolia.sh install` creates and funds it; `storage-sepolia.sh gas`, the STOR-GAS-1
+   reserve and top-up and the operator's gas alert count it with the node's own key.
+   `/v1/health` shows it (`beaconKeeper`, built) and the health watch alerts on a keeper with no
+   pass for 180 s, a lag above 300 s or a balance under the floor (built), so a dead keeper is
+   seen on a healthy chain, before the first stall.
+3. **The keeper's timing (built).** A pass every 30 s, every 5 s while a delivery is out. The
+   relays are asked at once, 5 s each. A delivery is broadcast without waiting for its receipt.
+   A delivery that the chain left out of 5 or more blocks for 30 s is replaced at the same nonce
+   with 25% higher fees, under the node's fee cap, and carries the relays' newest round. No
+   replacement while no block is made: during a stall a higher fee does not help (THREATS
+   BCN-KEEP-1). While blocks are made, the store's clock is at most about 100 s behind real time
+   (60 s limit, 30 s between passes, 5 s for the relays, 3 s a round, a block to include it),
+   plus 30 s for each replacement. After a stall, a delivery sent during it is mined in the first
+   blocks, and the fresh round follows one fast pass (5 s) later; if the chain's node refused the
+   send during the stall, one normal pass (30 s) later.
+4. **`anchorSeed(e)`**: anyone, inside epoch e's anchor window. The window opens at
+   `epochStart(e)` and closes at the first of block `epochStart(e) + epochBlocks / 8` and
+   `store.clock() > anchoredAt[e] + ANCHOR_SPAN`, where `anchoredAt[e]` is the store's clock at
+   the first anchor and `ANCHOR_SPAN` is 120 s. Each call sets
+   `anchorClock[e] = max(anchorClock[e], store.clock())`; the first also sets `anchoredAt[e]`. A
+   call never reverts for "already anchored", so a front-runner cannot make an honest call fail.
+   When the window has closed, `round(e) = roundAfter(anchorClock[e] + SEED_DELAY - 1)`,
+   `SEED_DELAY` = 300 s.
+5. **Why the highest clock, and why the span.** A store clock is a lower bound on real time, so
+   each call names a round due at least 300 s after a moment at or before it. The highest wins:
+   after a stall, a holder's first anchor with an old clock is raised by any honest node whose
+   keeper delivered a fresh round inside the window, and nobody can lower it. Every round named
+   in the window is due at least 300 s after `anchoredAt[e]`. The window lasts 120 s of the
+   store's clock, which the keeper holds within about 100 s of real time while blocks are made
+   (item 3), so it closes within about 220 s of real time: before any round named in it is due,
+   and nobody can raise again to re-roll a seed it already knows. The span is read from the
+   store's clock, not from `block.timestamp`: a chain that makes blocks slowly runs its own clock
+   slower than real time and would hold a window counted in it open past 300 s. A stall inside
+   the window is the exception (item 11).
+6. **Honest raises only when they matter.** A node calls `anchorSeed(e)` when no anchor is
+   stored, or when `anchorClock[e]` is more than 60 s behind the relays' newest round. In a
+   healthy epoch only the first call is made (about 50,000 gas); after a stall, one raise per
+   node that saw it.
+7. **Delivery of the anchored round** (as draft 5 item 4): once `round(e)` is due, any node
+   delivers it if the store lacks it (about 200,000 gas).
+8. **`recordSeed(e)`**: anyone, once. Refused with no anchor, while the anchor window is open,
+   before `round(e)` is delivered, after `epochStart(e) + epochBlocks / 2`, and while
+   `store.clock() > block.timestamp + 60` (the chain lags: "not yet", a detector, not the
+   defence). `seedOf[e] = store.seedFor(round(e), this, "storage", bytes32(e))`. No seed, no
+   check, no miss.
+9. **Declines: unchanged.** A decline sent in epoch e counts from e+1. Learning seed(e) before
+   epoch e ends needs the anchored round public before the window closes, which item 5 rules out
+   while blocks are made (review 6: counting from e+2 reopened STORAGE-16).
+10. **Epoch length.** The constructor refuses fewer than 16 blocks (each window at least 2
+   blocks; the local chain's 40-block rehearsal epochs stay valid). The real floor is the deploy
+   script's, which measures the chain's pace: the anchor window (an eighth), then 300 s, the
+   delivery and the record must fit in half the epoch, so `epochBlocks x pace >= 960 s`. A forge
+   test moves blocks and time together at 0.2 s.
+11. **Residual (STORAGE-7, for one epoch).** The attack needs (a) a stall of 300 s or more, and
+   (b) the anchor window to close after the resume before an honest raise lands: at most 600
+   blocks at 0.2 s (120 s of the store's clock, which runs with the chain's while nobody delivers a
+   fresh round). With the keeper's fast pass and the node's seed steps on
+   the same 5 s rule after a stall, an honest raise needs about 10 to 40 s of real time after the
+   resume, so the attack needs Base to make 600 blocks in that time: 15 to 60 blocks a second, 3
+   to 12 times its normal pace. Not measured: Base's pace while it catches up. Then the attacker
+   can choose among the public rounds of the stall for that epoch's seed (stepping the clock up
+   with older deliveries). The contract cannot close it: it learns only lower bounds on real time.
+12. **Node, gas, size** (as draft 5 items 8 to 12): the seed steps (anchor or raise, deliver,
+   record) and the answers on their own timer of at most 60 s, 5 s after a stall, apart from
+   fetching; about 300,000 gas a healthy epoch for the keepers, sized into the STOR-GAS-1 reserve
+   and top-up; rules 4 and 5 side by side until the move, `early.rs` learns StorageV5;
+   `anchorClock` and `anchoredAt` share one slot per epoch; `OnyxStorage` is 23,098 of 24,576
+   bytes: measure, and move the seed steps to a linked library if they do not fit.
+
+Before the build: review 7 of this draft.
+
+Review 7 of draft 6 (2026-11-30): not ready. High: a fresh delivery moves the store's clock past
+`anchoredAt[e] + ANCHOR_SPAN`, so after a stall of more than 120 s the keeper's own delivery closes
+the window and no honest raise can land: the raise helps only when the anchor was safe already.
+One transaction can then grind (anchor with the stale clock, deliver an older public round, raise,
+deliver a fresh round to close the window) among up to 40 public rounds after a stall of 300 s or
+more at the epoch's start, or keep-or-re-roll after a stall of 180 s inside a window; honest nodes
+on a 5 s timer make the stale anchor themselves. Medium: the sequencer can hold the chain's clock
+back and censor deliveries on demand (STORAGE-7 in every epoch, no on-chain fix); the keeper stayed
+stuck for good once a replaced delivery's first version was mined (it watched only the newest
+hash); the health watch did not see relays gone quiet, a delivery left out, or a lag between 100 s
+and 300 s. Low: raises fired in every healthy epoch; the keeper key check compared paths, not
+addresses, and not the storage key; item 3's timing words did not match the code; the epoch floors
+left no room for the node's timer; a record just after a resume still squeezed the answer window.
+The keeper findings are fixed in code (THREATS BCN-KEEP-2).
+
+Draft 7 (2026-11-30, failed review 8 the same day, not built). Draft 6 without raises: the anchor is fixed by
+its first call, and a lag seen during the epoch voids its checks instead.
+
+1. **The store** (as draft 6 item 1): the constructor takes the beacon store and refuses one
+   without code; a rules-5 node refuses to start unless `OnyxStorage.beacon()` is the manifest's
+   pinned `beaconStore` (address and code hash).
+2. **The keeper is required and watched.** A rules-5 storage node refuses to start without
+   `ONYX_BEACON_KEEPER_KEY_FILE`, and with a keeper key whose address is the operator, relay or
+   storage node key's (built, BCN-KEEP-2). `storage-sepolia.sh install` creates and funds the
+   keeper key; `storage-sepolia.sh gas`, the STOR-GAS-1 reserve and top-up and the operator's gas
+   alert count it. The health watch alerts on no pass for 180 s or a failed pass, a lag above
+   120 s, a delivery out for more than 60 s, no verifying relay answer for 120 s, and a key under
+   the floor (built); on a rules-5 node a keeper that is off is an alert, not a skip (to build
+   with rules 5).
+3. **The keeper's timing (built).** A pass every 30 s; every 5 s while a delivery is out, failed
+   passes too. A delivery is replaced, with 25% higher fees under the node's cap and the relays'
+   newest round, only once the chain made 5 or more blocks since it was sent and 30 s have passed
+   since a pass first saw such a block; any version mined, or the key's nonce used, ends it. While
+   blocks are made the store's clock is at most about 100 s behind real time, plus about 35 s for
+   each replacement.
+4. **`anchorSeed(e)`**: anyone, inside the first eighth of epoch e, counted in blocks only. The
+   first call stores `round(e) = roundAfter(store.clock() + SEED_DELAY - 1)`, `SEED_DELAY` = 300 s;
+   a later call returns without effect (no revert, so a front-runner makes no honest call fail).
+   It also notes a lag (item 5). No raises.
+5. **A lag voids the epoch.** `noteLag(e)`, anyone, and the same test inside `anchorSeed` and
+   `recordSeed`: at a block from `epochStart(e)` to the opening of e's miss settlement, if
+   `store.clock() > block.timestamp + LAG_EVIDENCE` (60 s), it sets `lagged[e]`. A lagged epoch
+   has no seed (`recordSeed` refuses), so no check, and no `settleMissed` for e, even if a seed
+   was recorded before the evidence. `settleMissed` for e opens an eighth of an epoch into e+1,
+   so a lag that ends e's answer window is seen in time. On a chain that keeps time no delivered
+   round can show such a lag (no drand round exists before its due time), so nobody can void a
+   healthy epoch. A storage node calls `noteLag(e)` once when it sees the lag (about 30,000 gas).
+6. **Why it holds.** An anchor names a public round only when the store's clock is more than
+   300 s behind real time. The keeper delivers a fresh round within one pass of blocks resuming
+   (item 3), which shows any lag of more than 60 s that is still there, and the epoch is voided.
+   So a public anchor survives only if the chain caught up by 240 s or more before the keeper's
+   first delivery landed (item 10). A holder that learns seed(e) early (in e-1's last blocks, from
+   the stale anchor it will make) and declines the right shards gains nothing: e is voided.
+7. **Delivery of the anchored round** (as draft 6 item 7): once `round(e)` is due, any node
+   delivers it if the store lacks it.
+8. **`recordSeed(e)`**: anyone, once. Refused when `lagged[e]` (after noting a lag itself), with
+   no anchor, before `round(e)` is delivered, and after `epochStart(e) + epochBlocks / 2`.
+   `seedOf[e] = store.seedFor(round(e), this, "storage", bytes32(e))`.
+9. **Declines: unchanged.** A decline sent in epoch e-1 counts from e (as today, e+1 of the
+   epoch it is sent in).
+10. **Residual (STORAGE-7).** (a) A stall of 300 s or more, then a catch-up of 240 s or more of
+    chain time before the keeper's first fresh delivery lands (about 5 to 40 s after blocks
+    resume): 6 to 48 times real time, about 30 to 240 blocks a second. Not measured: Base's pace
+    while it catches up. (b) The sequencer itself: it can hold the chain's clock back and leave
+    out keeper deliveries and `noteLag` calls, so the contract sees no lag and every anchor can
+    name a public round: STORAGE-7 in every epoch. No on-chain fix; it rests on the sequencer
+    not running a storage node (as today) and on the operator's alerts (a lag the keeper cannot
+    deliver against shows as a delivery out, BCN-KEEP-2).
+11. **Epoch length.** Between the anchor window (an eighth) and half the epoch there must be room
+    for the 300 s delay, the node's timer twice (deliver, record) and a margin: `3E/8 >= 450 s`,
+    so `E >= 1,200 s`. The constructor refuses fewer than 6,000 blocks on every chain but the
+    local one (chain id 31337, whose rehearsal epochs are 40 blocks); the deploy script measures
+    the chain's pace and refuses `epochBlocks x pace < 1,200 s`. A forge test moves blocks and
+    time together at 0.2 s.
+12. **Node, gas, size, cost.** The seed steps (anchor, note a lag, deliver, record) and the answers
+    run on their own timer of at most 60 s, 5 s while a lag shows, apart from fetching. A healthy
+    epoch: anchor about 50,000 gas, delivery about 200,000, record about 50,000; `noteLag` only
+    during a lag. Rules 4 and 5 side by side until the move; `early.rs` learns StorageV5. The
+    epoch state (`round`, `lagged`) fits one slot. `OnyxStorage` has 1,478 bytes free: measure,
+    and move the seed steps to a linked library if they do not fit. The cost: an epoch in which
+    the chain lags by 60 s or more has no checks, and a chain that lags for good has none.
+
+Before the build: review 8 of this draft.
+
+Review 8 of draft 7 (2026-11-30): not ready. High: a delivery shows a lag but nothing records it;
+`noteLag` was a separate call on the node's timer, and the evidence (`dueTime(latest)` more than
+60 s after `block.timestamp`) lasts only until the chain catches up past it, about 30 s after a
+330 s stall at a catch-up of 5 times real time, so a node looking every 60 s misses it about half
+the time and the stale anchor survives; that needs only 3 to 4 times, not the 6 to 48 the draft
+said. Medium: the tail that closes e's lag window (an eighth of e+1) is counted in blocks, which a
+catch-up runs through fast, so a lag that ends e's answer window can be missed before a settler
+slashes honest holders. Low: a refused record would undo its own note; the residual's arithmetic
+and the grinding choice it leaves; the node's ±25% timer jitter breaks the 450 s budget; the
+floors (6,000 blocks has no margin, the local chain needs 16, only two chains deploy at all); the
+node's settle loop, `copies`, saving mode and log reads need changes; nothing alerts on the
+chain's own clock lag; several statements did not match.
+
+Draft 8 (2026-11-30, not reviewed yet, not built). Draft 7 with the lag recorded by the delivery
+itself, not by a later call, and a wider window before misses are settled.
+
+1. **The store** (as draft 7 item 1).
+2. **The keeper is required and watched** (as draft 7 item 2), and it also reports the chain's own
+   clock lag (`chainLagSecs`: the relays' newest round's due time minus the newest block's
+   timestamp); the health watch alerts on it above 120 s, so an epoch voided by a lag, or a
+   sequencer that holds the clock back, is seen (built, BCN-KEEP-3). Each node process has its own
+   keeper key.
+3. **The keeper's timing** (built, as draft 7 item 3).
+4. **The delivery records the lag.** `OnyxBeaconStore.deliver` notes the block whenever the round
+   it delivers is due more than `LAG_EVIDENCE` (60 s) after `block.timestamp`, as intervals of
+   blocks (a lag delivery within `MERGE_BLOCKS` of the last one extends its interval). A view
+   `lagShownBetween(fromBlock, toBlock)` reads them from the newest. No separate call: the
+   keeper's delivery is the evidence, and nobody can delay it apart from the sequencer. On a chain
+   that keeps time no round is due more than 60 s after `block.timestamp` when it can be
+   delivered, so nobody can record a false lag.
+5. **`anchorSeed(e)`**: anyone, inside the first eighth of epoch e, in blocks. The first call
+   stores `round(e) = roundAfter(store.clock() + SEED_DELAY - 1)`, `SEED_DELAY` = 300 s; a later
+   call returns without effect. No raises.
+6. **A recorded lag voids the epoch.** Epoch e is void when `lagShownBetween(epochStart(e),
+   epochStart(e + 2) - 1)`: a lag delivered from e's start to the end of e+1. A void epoch has no
+   seed (`recordSeed` refuses) and no `settleMissed`, even when a seed was recorded before the
+   lag. Misses of e are settled from `epochStart(e + 2)` (today from e+1), for `SETTLE_EPOCHS`
+   epochs, so a whole epoch of blocks lies between e's last answer and the first settlement; the
+   wait before a removed node's bond returns grows by one epoch with it. Answers in a void epoch
+   stand and are paid; a wrong proof is a wrong proof whatever the clock. One lag can void two
+   epochs.
+7. **Why it holds.** An anchor names a public round only when the store's clock is more than
+   300 s behind real time. The keeper delivers a fresh round within one pass after blocks resume
+   (item 3), and that delivery records any lag of more than 60 s still there, in the same call.
+   Delivering an older round due at most 60 s after `block.timestamp` records nothing, but it
+   moves the store's clock by at most 60 s, so the keeper still delivers. A holder that learns
+   seed(e) early from the stale anchor it will make, and declines the right shards in e-1, gains
+   nothing: e is void.
+8. **`recordSeed(e)`**: anyone, once; refused when e is void so far, with no anchor, before
+   `round(e)` is delivered, and after `epochStart(e) + epochBlocks / 2`. The node delivers the
+   anchored round and records in the same tick.
+9. **Declines: unchanged** (a decline sent in e-1 counts from e).
+10. **Residuals (STORAGE-7).** (a) A stall of 300 s or more and a catch-up that brings the chain's
+    clock within 60 s of real time before the keeper's first fresh delivery lands, 5 to 40 s
+    after blocks resume. The lag shrinks by k-1 seconds a second at k times real time, so 240 s
+    needs k of 7 to 49 (35 to 245 blocks a second). The attacker then chooses the anchor among
+    about 20 public rounds (the anchor block, and an older round delivered first). (b) Slash
+    safety: a catch-up that runs through e's end and all of e+1 before that first delivery (an
+    epoch of 1,440 s in 40 s, k of 36 or more) leaves a squeezed answer window unvoided. (c) The
+    sequencer can hold the chain's clock back and leave out every keeper delivery: no lag is
+    recorded and every anchor can name a public round. No contract rule closes it; the keeper's
+    delivery left out alerts (`node.beacon_keeper.out`, BCN-KEEP-2) and the chain lag alerts
+    (item 2). Not measured: Base's pace while it catches up.
+11. **Epoch length.** Between the anchor window (an eighth) and half the epoch: the 300 s delay
+    plus a round (3 s), one node tick of at most 75 s (60 s with its ±25% jitter) to deliver and
+    record, about 30 s for the relays and inclusion, and a 60 s margin: `3E/8 >= 470 s`, so
+    `E >= 1,250 s`. The constructor refuses on Base Sepolia fewer than 7,200 blocks (today's epoch,
+    1,440 s at 0.2 s; `3E/8` = 540 s), and on the local chain fewer than 16. The deploy script
+    measures the pace and refuses `epochBlocks x pace < 1,250 s`. `epochBlocks` is fixed at deploy:
+    if Base cuts its block time, every epoch gets shorter in seconds; under the floor seeds fail
+    (no check, nobody slashed: the safe side), `copies` shows unseeded epochs, and the contract is
+    redeployed.
+12. **Node.** The seed steps (anchor, deliver, record) run before and apart from the log snapshot
+    that can fail during a catch-up, on a timer of at most 60 s, 5 s while the chain lags; saving
+    mode does not stop them. The settle loop starts at e+2 and skips void epochs. `copies` prints
+    a void epoch as void, not short, so the alert job stays quiet on it. `storage-sepolia.sh
+    install` creates and funds each node's keeper key.
+13. **Gas and size.** A delivery that records a lag costs about 22,000 to 44,000 gas more, only
+    during a lag; `settleMissed` reads one view that scans the store's lag intervals from the
+    newest (about one per stall). `OnyxStorage` has 1,478 bytes free: the seed steps go to a linked
+    library. `OnyxBeaconStore` grows by the lag record and its view (it is not deployed yet).
+14. **Cost.** An epoch whose window holds a lag has no checks; a chain that lags for good has none.
+
+Before the build: review 9 of this draft.
 
 ## Before any code
 

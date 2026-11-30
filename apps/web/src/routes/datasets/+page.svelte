@@ -417,14 +417,17 @@
 			if (!link.d || none) return;
 			const { moved: m, removed } = await successor(link.d);
 			if (!m) return void (removed ? (ended = { from: link.d, catalog: removed.catalog }) : (missing = link.d));
-			gone = { from: link.d, ...m };
-			if (!m.live || !m.to) return;
-			// The dataset moved: search for the id it moved to and open that one.
+			if (!m.live || !m.to) return void (gone = { from: link.d, ...m });
+			// The dataset moved: search for the id it moved to and open that one. The note says
+			// "It is open below" only once it is: a successor the node's list does not hold is said
+			// as not served, never first as open (the gate of 2026-11-30 read the note in between).
 			query = cleanSearch(m.to.split('/')[1]);
 			await load(cleanSearch(query));
 			const to = found.find((x) => idOf(x) === m.to);
-			if (to) await openLinked(to);
-			else gone = { from: link.d, to: m.to, live: false };
+			if (to) {
+				gone = { from: link.d, ...m };
+				await openLinked(to);
+			} else gone = { from: link.d, to: m.to, live: false };
 		} finally {
 			if (arriving === hash) arriving = null;
 		}

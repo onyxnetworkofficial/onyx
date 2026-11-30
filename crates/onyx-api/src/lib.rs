@@ -524,6 +524,9 @@ pub struct ApiState {
     /// The proposal intake (ROADMAP S5), for `/v1/health` (THREATS
     /// INTAKE-OBS-1). Set with [`ApiState::with_intake`].
     pub intake: Option<Arc<submit::SubmitStore>>,
+    /// The drand delivery keeper (THREATS BCN-LAG-1), for `/v1/health`. Set with
+    /// [`ApiState::with_beacon_keeper`].
+    pub beacon_keeper: Option<beacon_keeper::StatusHandle>,
     inflight: Arc<Semaphore>,
     /// The [`local_reserve`] permits, apart from `inflight`; both together
     /// are `max_concurrency`.
@@ -591,6 +594,7 @@ impl ApiState {
             observe: None,
             storage: None,
             intake: None,
+            beacon_keeper: None,
         })
     }
 
@@ -736,6 +740,13 @@ impl ApiState {
     /// tell the operator before, not after, honest proposals are refused.
     pub fn with_intake(mut self, store: Arc<submit::SubmitStore>) -> Self {
         self.intake = Some(store);
+        self
+    }
+
+    /// Report the drand delivery keeper on `/v1/health` (THREATS BCN-LAG-1): its last pass, the
+    /// lag it saw and its key's balance, so a keeper that stopped is seen before the first stall.
+    pub fn with_beacon_keeper(mut self, status: beacon_keeper::StatusHandle) -> Self {
+        self.beacon_keeper = Some(status);
         self
     }
 }
@@ -1999,6 +2010,8 @@ async fn health(State(state): State<Arc<ApiState>>) -> Response {
         "storage": state.storage.as_ref().map(|s| s.status_json()),
         // THREATS INTAKE-OBS-1: the proposal intake's journal and day budget (null when off).
         "intake": state.intake.as_ref().map(|s| s.health_json()),
+        // THREATS BCN-LAG-1: the drand delivery keeper (null when off).
+        "beaconKeeper": state.beacon_keeper.as_ref().map(beacon_keeper::health_json),
     }))
     .into_response();
     r.headers_mut()

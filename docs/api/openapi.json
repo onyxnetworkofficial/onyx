@@ -3567,6 +3567,124 @@
                 "type": "null"
               }
             ]
+          },
+          "beaconKeeper": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The drand delivery keeper (ADR-0068 amendment 2, THREATS BCN-LAG-1; docs/ops/config.md ONYX_BEACON_KEEPER_KEY_FILE): every 30 s it reads the relays' newest verified quicknet round and delivers it to `store` when the store's clock is more than 60 s behind. `lastPassUnix` is when its last pass ended (0 before the first); `last` what that pass did; `lagSecs` how far the store's clock was behind the relays' newest round (`newestRound`); `sent` deliveries and fee-raised replacements since the node started; `balanceWei` its own key's balance (null when the read failed); `outSinceUnix` when the delivery still out was first sent (null: none out); `noRelaySinceUnix` since when no relay has served a verifying round (null: the last pass got one; THREATS BCN-KEEP-2); `chainLagSecs` how far the newest block's timestamp was behind the relays' newest round (null: not read; a delivery does not cure it, THREATS BCN-KEEP-3). Null when the keeper is off.",
+                "properties": {
+                  "store": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  },
+                  "address": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  },
+                  "lastPassUnix": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "last": {
+                    "type": "string",
+                    "enum": [
+                      "",
+                      "fresh",
+                      "delivered",
+                      "pending",
+                      "replaced",
+                      "no-relay",
+                      "error"
+                    ]
+                  },
+                  "newestRound": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "lagSecs": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "sent": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "lastError": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "balanceWei": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "outSinceUnix": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "noRelaySinceUnix": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "chainLagSecs": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "address",
+                  "balanceWei",
+                  "chainLagSecs",
+                  "lagSecs",
+                  "last",
+                  "lastError",
+                  "lastPassUnix",
+                  "newestRound",
+                  "noRelaySinceUnix",
+                  "outSinceUnix",
+                  "sent",
+                  "store"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [

@@ -1283,3 +1283,39 @@ fn bcn_lag_1_the_beacon_keeper_runs_on_its_own_key() {
     m.insert("ONYX_BEACON_KEEPER_KEY_FILE", "  ");
     assert_eq!(load(&m).expect("config").beacon_keeper_key_file, None);
 }
+
+#[cfg(unix)]
+#[test]
+fn bcn_keep_2_the_keeper_key_is_compared_by_address_with_every_sending_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("onyx-node-keeper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let write = |name: &str, byte: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("0x{}\n", byte.repeat(32))).expect("write");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        p
+    };
+    let storage = write("storage", "22");
+    let other = write("other", "33");
+    // The storage node's key under another path (the config compares paths only): refused.
+    let e = crate::config::keeper_key_is_its_own(
+        &[0x22; 32],
+        &[
+            ("operator", other.as_path()),
+            ("storage node", storage.as_path()),
+        ],
+    )
+    .expect_err("same key");
+    assert!(e.contains("storage node"), "{e}");
+    assert!(!e.contains("22222222"), "errors never echo a key: {e}");
+    crate::config::keeper_key_is_its_own(
+        &[0x44; 32],
+        &[
+            ("operator", other.as_path()),
+            ("storage node", storage.as_path()),
+        ],
+    )
+    .expect("its own key");
+    let _ = std::fs::remove_dir_all(&dir);
+}

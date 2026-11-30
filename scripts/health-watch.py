@@ -97,6 +97,12 @@ SCHEMA = {
         "level3_retrying_max": INT,
         "intake_recorded_max_pct": INT,
         "intake_day_max_pct": INT,
+        "beacon_keeper_pass_age_max_s": INT,
+        "beacon_keeper_lag_max_s": INT,
+        "beacon_keeper_out_max_s": INT,
+        "beacon_keeper_no_relay_max_s": INT,
+        "beacon_keeper_chain_lag_max_s": INT,
+        "beacon_keeper_gas_floor_wei": str,
     },
     "rpc": {"timeout_s": (int, float), "tries": INT, "head_age_max_s": INT, "finalized_lag_max_blocks": INT},
     "balances": {"deployer_wei_min": str, "operator_wei_min": str, "publisher_wei_min": str},
@@ -127,6 +133,8 @@ CHECKS = {
     "node.level3", "node.level3.stopped", "node.level3.breaker", "node.level3.pending_for",
     "node.level3.pending", "node.level3.refused_new", "node.level3.retrying",
     "node.intake", "node.intake.cap", "node.intake.day",
+    "node.beacon_keeper", "node.beacon_keeper.lag", "node.beacon_keeper.out", "node.beacon_keeper.relays",
+    "node.beacon_keeper.chain_lag", "node.beacon_keeper.gas",
     "rpc.up", "rpc.chain", "rpc.head_age", "rpc.finalized_lag",
     "balances.deployer_eth", "balances.operator_eth", "balances.publisher_eth", "balances.revenue",
     "site.up", "site.public",
@@ -783,6 +791,69 @@ def node_checks(cfg, h, now, facts, mem):
         out.append(guarded("node.intake.day", lambda: share(
             "node.intake.day", "today", "perDay", n["intake_day_max_pct"],
             "proposals recorded today by all clients; at the day's budget every new one is refused until 00:00 UTC")))
+
+    # The drand delivery keeper (THREATS BCN-LAG-1): it keeps the beacon store's clock near real
+    # time, and the time rules of the settlement and the storage seed rest on it. A keeper that
+    # stopped or fails, a store's clock left behind, or a key low on gas alerts; a keeper that is
+    # off, or a node from before the field, prints a skip line.
+    bk = h.get("beaconKeeper", "missing")
+    if bk == "missing":
+        out.append(skip("node.beacon_keeper", "no beaconKeeper on /v1/health (a node before THREATS BCN-LAG-1)"))
+    elif bk is None:
+        out.append(skip("node.beacon_keeper", "the drand delivery keeper is off"))
+    elif not isinstance(bk, dict):
+        out.append(bad("node.beacon_keeper", detail="malformed /v1/health: beaconKeeper is not an object"))
+    else:
+        def pass_age():
+            last = field(h, ("beaconKeeper", "lastPassUnix"), int)
+            if field(h, ("beaconKeeper", "last"), str) == "error":
+                return bad("node.beacon_keeper", detail="the keeper's last pass failed: " + str(bk.get("lastError"))[:200])
+            return at_most("node.beacon_keeper", max(0, int(now) - last), n["beacon_keeper_pass_age_max_s"],
+                           "seconds since the drand keeper's last pass")
+        out.append(guarded("node.beacon_keeper", pass_age))
+        out.append(guarded("node.beacon_keeper.lag", lambda: at_most(
+            "node.beacon_keeper.lag", field(h, ("beaconKeeper", "lagSecs"), int), n["beacon_keeper_lag_max_s"],
+            "seconds the beacon store's clock was behind the relays' newest round")))
+
+        # THREATS BCN-KEEP-2 (review 7 of ADR-0068 draft 6): a delivery out too long, and relays
+        # that stopped answering, alert on their own: neither shows as a failed pass.
+        def since(key, check, limit, what):
+            def run():
+                v = bk.get(key)
+                if v is None:
+                    return ok(check, 0, limit)
+                if not isinstance(v, int) or isinstance(v, bool):
+                    raise Fault(f"malformed /v1/health: beaconKeeper.{key} is not a whole number")
+                return at_most(check, max(0, int(now) - v), limit, what)
+            return run
+        out.append(guarded("node.beacon_keeper.out", since(
+            "outSinceUnix", "node.beacon_keeper.out", n["beacon_keeper_out_max_s"],
+            "seconds the drand keeper's delivery has been out, not mined")))
+        out.append(guarded("node.beacon_keeper.relays", since(
+            "noRelaySinceUnix", "node.beacon_keeper.relays", n["beacon_keeper_no_relay_max_s"],
+            "seconds since a drand relay last served the keeper a verifying round")))
+
+        # THREATS BCN-KEEP-3: the chain's own clock behind the relays. A delivery does not cure
+        # it; it shows a catch-up, or a sequencer holding the clock back (storage epochs void).
+        def chain_lag():
+            v = bk.get("chainLagSecs")
+            if v is None:
+                return ok("node.beacon_keeper.chain_lag", 0, n["beacon_keeper_chain_lag_max_s"])
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise Fault("malformed /v1/health: beaconKeeper.chainLagSecs is not a whole number")
+            return at_most("node.beacon_keeper.chain_lag", v, n["beacon_keeper_chain_lag_max_s"],
+                           "seconds the chain's newest block was behind the relays' newest drand round")
+        out.append(guarded("node.beacon_keeper.chain_lag", chain_lag))
+
+        def gas():
+            b = bk.get("balanceWei")
+            if not isinstance(b, str) or not b.isdigit():
+                raise Fault("malformed /v1/health: beaconKeeper.balanceWei is not a whole number (the keeper could not read it)")
+            v, floor = int(b), int(n["beacon_keeper_gas_floor_wei"])
+            if v < floor:
+                return bad("node.beacon_keeper.gas", v, floor, f"the drand keeper's key holds {v} wei, under {floor}: top it up")
+            return ok("node.beacon_keeper.gas", v, floor)
+        out.append(guarded("node.beacon_keeper.gas", gas))
     return out
 
 

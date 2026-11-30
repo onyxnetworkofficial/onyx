@@ -976,6 +976,25 @@ pub const DEFAULT_RELAY_FEES: &str =
 /// The highest relay fee a configuration may set (one whole unit of a 6-decimal asset).
 pub const MAX_RELAY_FEE: u128 = 1_000_000;
 
+/// The drand keeper's key must not be another sending key of this node: two senders on one key
+/// race for nonces. Compared by address, so the same key under another path is refused too
+/// (THREATS BCN-KEEP-2; the config check compares paths only). `others` names each key file.
+pub fn keeper_key_is_its_own(
+    keeper: &[u8; 32],
+    others: &[(&str, &std::path::Path)],
+) -> Result<(), String> {
+    let me = onyx_api::x402::exact_evm::address(keeper)
+        .ok_or("ONYX_BEACON_KEEPER_KEY_FILE does not hold a valid secp256k1 key")?;
+    for (what, path) in others {
+        if onyx_api::x402::exact_evm::address(&read_key_file(path)?) == Some(me) {
+            return Err(format!(
+                "ONYX_BEACON_KEEPER_KEY_FILE holds the same key as the {what} key: the keeper needs its own key, or two senders race for nonces (THREATS BCN-KEEP-2)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read the operator key from `path`: 64 hex digits (an optional `0x` and
 /// surrounding whitespace allowed). Refuses a file other users can read or
 /// write (Unix), so a key is never left world-readable. Errors never contain

@@ -1340,7 +1340,8 @@ class Cli(Base):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         # disk.inodes skips on a file system with no inode count (btrfs; review OBS-DISK-R1 8).
-        self.assertTrue(lines and all(x["status"] == "ok" or (x["check"] == "disk.inodes" and x["status"] == "skip")
+        # node.beacon_keeper skips: this node runs no drand keeper (THREATS BCN-LAG-1).
+        self.assertTrue(lines and all(x["status"] == "ok" or (x["check"] in ("disk.inodes", "node.beacon_keeper") and x["status"] == "skip")
                                       for x in lines), p.stdout)
         self.fake.chain = 31337
         p = self.cli("--once", "--node", self.url + "/node", "--rpc", self.url + "/rpc", "--state", st)
@@ -1841,6 +1842,68 @@ class Intake(Base):
         self.assertIn('"intake": state.intake.as_ref().map(|s| s.health_json()),',
                       (ROOT / "crates/onyx-api/src/lib.rs").read_text())
 
+
+
+class BeaconKeeper(Base):
+    """THREATS BCN-LAG-1: the drand delivery keeper on /v1/health (crates/onyx-api/src/beacon_keeper.rs
+    fn health_json). A keeper that stopped or failed, a store's clock it left behind, or its key low
+    on gas alerts; a keeper that is off, or a node from before the field, is a skip and never a page."""
+
+    def keeper(self, **kw):
+        k = {"store": "0x" + "be" * 20, "address": "0x" + "44" * 20, "lastPassUnix": self.now - 20,
+             "last": "fresh", "newestRound": 34_000_000, "lagSecs": 2, "sent": 0, "lastError": None,
+             "balanceWei": "300000000000000", "outSinceUnix": None, "noRelaySinceUnix": None,
+             "chainLagSecs": 1}
+        k.update(kw)
+        self.fake.health["beaconKeeper"] = k
+
+    def test_a_healthy_keeper_passes(self):
+        self.fresh()
+        self.keeper()
+        for check in ("node.beacon_keeper", "node.beacon_keeper.lag", "node.beacon_keeper.out",
+                      "node.beacon_keeper.relays", "node.beacon_keeper.chain_lag", "node.beacon_keeper.gas"):
+            self.assert_ok(check)
+
+    def test_a_keeper_that_stopped_alerts_at_the_edge(self):
+        lim = self.cfg["node"]["beacon_keeper_pass_age_max_s"]
+        self.edge("node.beacon_keeper", lambda v: self.keeper(lastPassUnix=self.now - v), lim)
+
+    def test_a_store_left_behind_alerts_at_the_edge(self):
+        lim = self.cfg["node"]["beacon_keeper_lag_max_s"]
+        self.edge("node.beacon_keeper.lag", lambda v: self.keeper(lagSecs=v), lim)
+
+    def test_a_delivery_out_too_long_alerts_at_the_edge(self):
+        lim = self.cfg["node"]["beacon_keeper_out_max_s"]
+        self.edge("node.beacon_keeper.out", lambda v: self.keeper(last="pending", outSinceUnix=self.now - v), lim)
+
+    def test_relays_gone_quiet_alert_at_the_edge(self):
+        lim = self.cfg["node"]["beacon_keeper_no_relay_max_s"]
+        self.edge("node.beacon_keeper.relays", lambda v: self.keeper(last="no-relay", noRelaySinceUnix=self.now - v), lim)
+
+    def test_a_chain_clock_left_behind_alerts_at_the_edge(self):
+        lim = self.cfg["node"]["beacon_keeper_chain_lag_max_s"]
+        self.edge("node.beacon_keeper.chain_lag", lambda v: self.keeper(chainLagSecs=v), lim)
+
+    def test_a_failed_pass_and_a_key_low_on_gas_alert(self):
+        self.fresh()
+        self.keeper(last="error", lastError="deliver round 1: rpc down")
+        self.assertIn("rpc down", self.assert_alert("node.beacon_keeper")["detail"])
+        floor = int(self.cfg["node"]["beacon_keeper_gas_floor_wei"])
+        self.edge("node.beacon_keeper.gas", lambda v: self.keeper(balanceWei=str(floor - 1 + (1 - v))), 0)
+        self.fresh()
+        self.keeper(balanceWei=None)
+        self.assert_alert("node.beacon_keeper.gas")
+
+    def test_off_or_an_older_node_is_a_skip(self):
+        for setter in (lambda h: h.__setitem__("beaconKeeper", None), lambda h: h.pop("beaconKeeper", None)):
+            self.fresh()
+            self.fake.health = healthy_node()
+            setter(self.fake.health)
+            code, by = self.run_watch()
+            self.assertEqual((by["node.beacon_keeper"]["status"], code), ("skip", 0))
+            for check in ("node.beacon_keeper.lag", "node.beacon_keeper.out", "node.beacon_keeper.relays",
+                          "node.beacon_keeper.chain_lag", "node.beacon_keeper.gas"):
+                self.assertNotIn(check, by)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

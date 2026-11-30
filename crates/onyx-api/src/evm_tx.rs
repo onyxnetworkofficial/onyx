@@ -521,6 +521,21 @@ impl<T: JsonRpc> Sender<T> {
         max_fee_cap: u128,
         lock_wait: Duration,
     ) -> Result<Sent, SendError> {
+        self.replace_with_data(prev, prev.tx.data.clone(), bump_pct, max_fee_cap, lock_wait)
+            .await
+    }
+
+    /// [`Sender::replace`] with new calldata to the same recipient, at the same nonce and gas
+    /// limit: a replacement that carries a newer value than the one it replaces (the drand
+    /// keeper's delivery of the relays' newest round, THREATS BCN-KEEP-1).
+    pub async fn replace_with_data(
+        &self,
+        prev: &Sent,
+        data: Vec<u8>,
+        bump_pct: u32,
+        max_fee_cap: u128,
+        lock_wait: Duration,
+    ) -> Result<Sent, SendError> {
         let _one_at_a_time = tokio::time::timeout(lock_wait, self.lock.lock())
             .await
             .map_err(|_| SendError::Busy)?;
@@ -537,6 +552,7 @@ impl<T: JsonRpc> Sender<T> {
         let tx = Tx1559 {
             max_priority_fee_per_gas: bump(prev.tx.max_priority_fee_per_gas).min(max_fee),
             max_fee_per_gas: max_fee,
+            data,
             ..prev.tx.clone()
         };
         self.sign_and_send(tx).await

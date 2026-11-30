@@ -67,9 +67,9 @@
 use onyx_api::evm_tx::Sender;
 use onyx_api::roots::{HttpJsonRpc, JsonRpc};
 use onyx_api::storage::{
-    anchor_in_catalog, deal_call, deal_fits_rules, epoch_report, fetch_manifest, read_rows_in,
-    settle_epoch, status_reads_shards, Epochs, ExclScope, HyperGet, ManifestAnchor, Snapshot,
-    StorageChain, TxSend, ViewOpts, STATUS_SHARDS,
+    anchor_in_catalog, copies_report, deal_call, deal_fits_rules, deal_line_json, epoch_report,
+    fetch_manifest, read_rows_in, settle_epoch, status_reads_shards, Epochs, ExclScope, HyperGet,
+    ManifestAnchor, Snapshot, StorageChain, TxSend, ViewOpts, STATUS_SHARDS,
 };
 use onyx_api::x402::HyperPost;
 use onyx_bulk::manifest::Manifest;
@@ -825,18 +825,22 @@ async fn copies(o: &Opts) -> Res<()> {
     }
     let span = Epochs::Span(e.saturating_sub(1), e);
     let s = view(o, &c, span, false, ExclScope::Slots).await?;
-    let r = epoch_report(&c, &s, e).await?;
-    let line = r["deals"]
-        .as_array()
-        .and_then(|d| d.iter().find(|x| x["deal"] == json!(deal)))
-        .cloned();
+    // Only the challenges and one slotStatus read each: no log scan (copies_report).
+    let settled = s.epoch > e.saturating_add(onyx_storage::SETTLE_EPOCHS);
+    let line = copies_report(&c, &s, e)
+        .await?
+        .map(|ls| ls.into_iter().find(|l| l.deal == deal));
     let mut v = match line {
-        Some(l) => l,
+        Some(Some(l)) => deal_line_json(&l, settled),
+        Some(None) => {
+            json!({"deal": deal, "paid_for": null, "asked": 0, "passed": 0, "short": true,
+                             "note": "the deal is not among the epoch's checked deals"})
+        }
         None => json!({"deal": deal, "paid_for": null, "asked": 0, "passed": 0, "short": true,
                        "note": "no seed recorded for the epoch: no copy was checked"}),
     };
     v["epoch"] = json!(e);
-    v["settled"] = r["settled"].clone();
+    v["settled"] = json!(settled);
     println!("{v:#}");
     if v["short"] == json!(true) {
         return Err(format!(

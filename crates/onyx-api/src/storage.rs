@@ -4005,15 +4005,23 @@ pub async fn open_asks(
     Ok(out)
 }
 
-/// The accounts of epoch `e` (R-STOR-10): every challenge the placement
-/// implies with its status, and per node what it was asked, passed,
-/// failed and missed, earned and lost (from the `Answered` and `Slashed`
-/// events of that epoch).
-pub async fn epoch_report(chain: &StorageChain, s: &Snapshot, e: u64) -> Result<Value, String> {
-    use onyx_storage::epoch::{EpochAccounts, Outcome};
+/// An epoch's seed, the deals running in it and every challenge of it.
+type EpochAsks = (
+    Hash32,
+    Vec<onyx_storage::epoch::DealAsk>,
+    Vec<onyx_storage::epoch::Ask>,
+);
+
+/// Epoch `e`'s seed, the deals running in it (closed ones too) and every challenge the placement
+/// implies; `None` when the epoch has no seed (no check ran).
+async fn epoch_asks(
+    chain: &StorageChain,
+    s: &Snapshot,
+    e: u64,
+) -> Result<Option<EpochAsks>, String> {
     let seed = chain.seed_of(e).await?;
     if seed == Hash32::ZERO || e == 0 {
-        return Ok(json!({"epoch": e, "seed": null, "asks": [], "lines": []}));
+        return Ok(None);
     }
     let ask = |id: u64, info: &DealInfo| onyx_storage::epoch::DealAsk {
         id,
@@ -4049,6 +4057,40 @@ pub async fn epoch_report(chain: &StorageChain, s: &Snapshot, e: u64) -> Result<
         &s.excl,
         &s.jailed,
     );
+    Ok(Some((seed, deals, asks)))
+}
+
+/// Each deal's checks of epoch `e` and how many proved (THREATS STOR-GAS-1, `onyx-storage
+/// copies`): only the challenges and one `slotStatus` read each, no log scan, so a timer can run
+/// it for every epoch. `None` when the epoch has no seed.
+pub async fn copies_report(
+    chain: &StorageChain,
+    s: &Snapshot,
+    e: u64,
+) -> Result<Option<Vec<onyx_storage::epoch::DealLine>>, String> {
+    let Some((_, deals, asks)) = epoch_asks(chain, s, e).await? else {
+        return Ok(None);
+    };
+    let mut states: Vec<(u64, u8)> = Vec::new();
+    for a in &asks {
+        states.push((a.deal, chain.slot_status(a.deal, e, a.slot, &a.node).await?));
+    }
+    Ok(Some(onyx_storage::epoch::deal_lines(
+        &deals,
+        s.params.money.challenges_per_deal,
+        &states,
+    )))
+}
+
+/// The accounts of epoch `e` (R-STOR-10): every challenge the placement
+/// implies with its status, and per node what it was asked, passed,
+/// failed and missed, earned and lost (from the `Answered` and `Slashed`
+/// events of that epoch).
+pub async fn epoch_report(chain: &StorageChain, s: &Snapshot, e: u64) -> Result<Value, String> {
+    use onyx_storage::epoch::{EpochAccounts, Outcome};
+    let Some((seed, deals, asks)) = epoch_asks(chain, s, e).await? else {
+        return Ok(json!({"epoch": e, "seed": null, "asks": [], "lines": []}));
+    };
     let mut acc = EpochAccounts::new(&asks);
     let mut paid: BTreeMap<(u64, u32, NodeId), u128> = BTreeMap::new();
     // Answers of epoch e are sent in e and its misses are settled in the two

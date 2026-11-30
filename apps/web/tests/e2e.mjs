@@ -918,9 +918,16 @@ try {
 		// E9: the sections above finish their own checks after this one and grow, which moved the
 		// button under a click taken too early; click once the page is still, and see it pressed.
 		await settled(forged);
-		const rangeDay = forged.getByTestId('history-range-day');
-		await rangeDay.click();
-		await attr(rangeDay, 'aria-pressed', 'true');
+		// The panel around the button can draw again while the history checks finish, which makes the
+		// button a new element: a watch on the old element then waits forever (gate of 2026-11-30:
+		// "aria-pressed stayed false"). Find the pressed button by selector each time, and click again
+		// if the first click landed on the old element.
+		const dayPressed = forged.locator('[data-testid="history-range-day"][aria-pressed="true"]');
+		for (let i = 0; i < 3 && (await dayPressed.count()) === 0; i++) {
+			await forged.getByTestId('history-range-day').click();
+			await dayPressed.waitFor({ timeout: 20000 }).catch(() => {});
+		}
+		expect((await dayPressed.count()) === 1, 'forged: the 1 day range is pressed');
 		expect(await forged.getByTestId('history-days').locator('button').last().isDisabled(), 'forged: the edited day cannot be shown');
 	}
 

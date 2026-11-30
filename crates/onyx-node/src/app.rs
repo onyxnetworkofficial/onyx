@@ -999,15 +999,27 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
             return Err("ONYX_BEACON_KEEPER_KEY_FILE needs the manifest's beaconStore pin: the store the keeper delivers to".into())
         }
         (Some(p), Some((store, _))) => {
+            let keeper_key = read_key_file(p)?;
+            let mut others: Vec<(&str, &std::path::Path)> = Vec::new();
+            if let Some(f) = c.operator_key_file.as_deref() {
+                others.push(("operator", f));
+            }
+            if let Some(f) = c.relay_key_file.as_deref() {
+                others.push(("relay", f));
+            }
+            if let Some(sc) = &c.storage {
+                others.push(("storage node", sc.key_file.as_path()));
+            }
+            crate::config::keeper_key_is_its_own(&keeper_key, &others)?;
             let relays = onyx_api::beacon_keeper::HttpRelays::new(
                 onyx_coordinator::timelock::DRAND_RELAYS
                     .iter()
                     .map(|r| (*r).to_string())
                     .collect(),
-                onyx_api::storage::HyperGet::new(Duration::from_secs(15)),
+                onyx_api::storage::HyperGet::new(onyx_api::beacon_keeper::RELAY_TIMEOUT),
             )?;
             let k = onyx_api::beacon_keeper::BeaconKeeper::new(
-                sender(read_key_file(p)?)?,
+                sender(keeper_key)?,
                 store,
                 Arc::new(relays),
             );
@@ -1016,6 +1028,7 @@ async fn serve(l: Loaded, gates: Vec<Arc<dyn ServingGate>>) -> Res<()> {
                 hx(&store),
                 hx(&k.address())
             );
+            state = state.with_beacon_keeper(k.status());
             Some(k.spawn(onyx_api::beacon_keeper::PASS_EVERY))
         }
     };
