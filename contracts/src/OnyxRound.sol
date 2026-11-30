@@ -70,8 +70,10 @@ library OnyxRound {
     uint32 internal constant MIN_PANEL = 3;
     /// Blocks kept at the end of the dispute tail for `settleCase` batches: a rerun deadline
     /// never passes `lockEnd - SETTLE_MARGIN`, so a decided case can be judged while stakes
-    /// are still locked (M6-L2-F4).
-    uint64 internal constant SETTLE_MARGIN = 64;
+    /// are still locked (M6-L2-F4). 1,500 blocks: about 300 s at Base Sepolia's 0.2 s blocks,
+    /// 50 minutes at 2 s. It was 64, sized for 2 s blocks: 12.8 s at 0.2 s to send every judging
+    /// batch before the stakes unlock (THREATS ROUND-PACE-1).
+    uint64 internal constant SETTLE_MARGIN = 1_500;
 
     // Round timing rules (ADR-0022 items 13, 24, 33-34; ADR-0024 item 3), re-exported by
     // `OnyxSettlement` under the same names.

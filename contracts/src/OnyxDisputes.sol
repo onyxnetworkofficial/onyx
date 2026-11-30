@@ -124,8 +124,9 @@ contract OnyxDisputes {
     uint64 public constant PANEL_BEACON_DELAY = OnyxRound.BEACON_MARGIN;
     /// Blocks after a decision that a challenger whose claim is not revealed yet can still
     /// reveal it before anyone may judge the case, so a `resolve` front-run cannot turn an
-    /// Overturned into a Corrected (M6-L3-F2). Fits inside `SETTLE_MARGIN` (64).
-    uint64 public constant CLAIM_GRACE = 16;
+    /// Overturned into a Corrected (M6-L3-F2). 300 blocks: about 60 s at Base Sepolia's 0.2 s
+    /// blocks (it was 16, 3.2 s there: THREATS ROUND-PACE-1). Fits inside `SETTLE_MARGIN` (1,500).
+    uint64 public constant CLAIM_GRACE = 300;
 
     mapping(bytes32 => Case) internal _cases;
     /// caseId => level => member => vote.

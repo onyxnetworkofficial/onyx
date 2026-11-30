@@ -124,10 +124,10 @@ contract OnyxSettlementL44Test is OnyxSettlementReviewTest {
 
     /// Stakes now stay locked through the dispute tail (ADR-0024 item 3): `settleRound` and
     /// a void still slash after `pendingClose`, and nothing slashes once the lock has ended
-    /// (base + 9556 here), when stakes may have been withdrawn.
+    /// (base + 10,992 here), when stakes may have been withdrawn.
     function test_L44_F7_NoRoundLevelSlashAfterLocksEnd() public {
         _disputedRound();
-        vm.roll(base + 9556);
+        vm.roll(base + 10_992);
         vm.expectRevert(OnyxLedger.WrongPhase.selector);
         st.settleRound(ID);
         st.voidShard(ID, shard);

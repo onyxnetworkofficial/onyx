@@ -944,17 +944,17 @@ contract OnyxSettlementTest is OnyxSettlementFixture {
 
     function test_UnbondingWaitsForDelayAndRoundLock() public {
         // Locks every member until pendingClose + dispute tail (ADR-0024 item 3): 600 + 2 x 200
-        // + 2 x (DRAW_WINDOW 4,096 + 50 + 50 + 50) + SETTLE_MARGIN 64 = base + 9,556.
+        // + 2 x (DRAW_WINDOW 4,096 + 50 + 50 + 50) + SETTLE_MARGIN 1,500 = base + 10,992.
         _open();
         vm.prank(vals[0]);
         sx().requestUnbond();
         (,, uint64 unbondAt,) = st.validators(vals[0]);
-        assertEq(unbondAt, base + 9556, "round lock beats the 50-block delay");
-        vm.roll(base + 9555);
+        assertEq(unbondAt, base + 10_992, "round lock beats the 50-block delay");
+        vm.roll(base + 10_991);
         vm.prank(vals[0]);
         vm.expectRevert(OnyxLedger.Locked.selector);
         sx().withdrawStake();
-        vm.roll(base + 9556);
+        vm.roll(base + 10_992);
         vm.prank(vals[0]);
         sx().withdrawStake();
         assertEq(st.balanceOf(vals[0]), STAKE);

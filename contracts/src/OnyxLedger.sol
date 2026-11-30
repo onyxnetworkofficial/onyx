@@ -239,8 +239,8 @@ abstract contract OnyxLedger {
     uint64 public constant MIN_PENDING_GAP = OnyxRound.MIN_PENDING_GAP;
     /// The store of checked drand rounds the sampling seed is read from (ADR-0068).
     IOnyxBeaconStore public immutable beacon;
-    /// Longest a round may run, from opening to `pendingClose`, in blocks (about 2.3 days at
-    /// Base's 2 s blocks). Every height in the config is ordered below `pendingClose`, so this
+    /// Longest a round may run, from opening to `pendingClose`, in blocks (about 5.6 hours at
+    /// Base Sepolia's 0.2 s blocks, 2.3 days at 2 s; THREATS ROUND-PACE-1). Every height in the config is ordered below `pendingClose`, so this
     /// bounds them all; without it a coordinator could lock every stake ~forever (M6-L35-F1).
     uint64 public constant MAX_ROUND_SPAN = OnyxRound.MAX_ROUND_SPAN;
     /// Longest dispute tail after `pendingClose` (`OnyxRound.disputeTail`), in blocks: stakes

@@ -709,19 +709,30 @@ contract OnyxDisputesTest is OnyxSettlementFixture {
         _solvent();
     }
 
+    /// THREATS ROUND-PACE-1: a challenger has about 60 s at Base Sepolia's 0.2 s blocks to reveal
+    /// its claim after a decision (16 blocks were 3.2 s there), inside the settle margin.
+    function test_ROUND_PACE_1_TheClaimGraceHoldsAtFastBlocks() public view {
+        assertGe(uint256(dsp.CLAIM_GRACE()) * 200, 60_000, "60 s at 0.2 s blocks");
+        assertLt(dsp.CLAIM_GRACE(), 1_500, "inside SETTLE_MARGIN");
+    }
+
     /// M6-L2-F4: a rerun deadline never passes `lockEnd - SETTLE_MARGIN`, so the decided case
     /// is judged while stakes are locked. A case sent to the rerun later can only expire.
     function test_L2_F4_RerunDeadlineLeavesTheSettleMargin() public {
         _unanimousOn(fields.root, 4);
         bytes32 id = _challenge(OTHER, 1_000);
         (,, uint64 anchor,) = dsp.panel(id, 0);
-        // pendingClose (base + 600) + tail 8,956 = lockEnd base + 9,556; the cap is 64 earlier.
-        uint256 cap = base + 9556 - 64;
+        // pendingClose (base + 600) + tail 10,392 = lockEnd base + 10,992; the cap is
+        // SETTLE_MARGIN (1,500) earlier.
+        uint256 cap = base + 10_992 - 1_500;
         vm.roll(cap - 10);
         assertGt(block.number, uint256(anchor) + dsp.DRAW_WINDOW());
         dsp.resolve(id); // never drawn: to the rerun
         (,,,,, uint64 deadline,) = dsp.caseInfo(id);
         assertEq(deadline, cap, "capped, not cap - 10 + challengeWindow");
+        // THREATS ROUND-PACE-1: from the capped deadline to the lock's end, every judging batch
+        // has about 300 s at Base Sepolia's 0.2 s blocks (64 blocks were 12.8 s there).
+        assertGe((base + 10_992 - uint256(deadline)) * 200, 300_000, "300 s at 0.2 s blocks");
         vm.roll(cap);
         vm.expectRevert(OnyxDisputes.WrongPhase.selector);
         dsp.arbitrate(id, fields.root);

@@ -128,7 +128,7 @@ the EIP-170 limit (RESEARCH.md "M6 loop 2"), so the game cannot be added to it.
      half burned. R different and its revealed claim = R (Overturned): keeps the rest and earns
      half of the miner bonds lost; R different otherwise (Corrected): loses the rest. The
      challenger commits its claim at `challenge` and may reveal it until the case is judged;
-     `settleCase` waits `CLAIM_GRACE` (16) blocks after a decision against the old root for an
+     `settleCase` waits `CLAIM_GRACE` (16 blocks; 300 since 2026-11-30, THREATS ROUND-PACE-1) after a decision against the old root for an
      unrevealed claim, so a `resolve` front-run cannot turn Overturned into Corrected
      (M6-L3-F2; Rust names the claimed root in the open challenge, so it has no such gap).
    - A drawn panel where nobody revealed costs its funder the full panel's fees, burned

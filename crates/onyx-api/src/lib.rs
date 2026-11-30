@@ -422,7 +422,8 @@ impl Default for ApiConfig {
             root_miss_ttl: Duration::from_secs(5),
             root_lookups_per_minute: 120,
             free_attempts_per_minute: 30,
-            // Base mines a block every 2 s.
+            // One new block on a chain of 2 s blocks, about ten on Base Sepolia's 0.2 s blocks
+            // (THREATS ROUND-PACE-1): a recheck does not read the same block again.
             settle_recheck_wait: Duration::from_secs(2),
         }
     }

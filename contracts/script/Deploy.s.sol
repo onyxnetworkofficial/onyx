@@ -41,7 +41,9 @@ contract Deploy is Script {
     function defaults() public pure returns (Params memory) {
         return Params({
             domain: "onyx.testnet",
-            unbondDelay: 1_800, // about 1 hour at 2 s blocks
+            // About 1 hour at Base Sepolia's 0.2 s blocks (10 hours at 2 s). It was 1,800, sized
+            // for 2 s blocks: 6 minutes there (THREATS ROUND-PACE-1).
+            unbondDelay: 18_000,
             minValidatorStake: 100e6,
             minCoordinatorBond: 100e6,
             canarySlash: 10e6

@@ -34,6 +34,12 @@ contract DeployTest is Test {
         );
     }
 
+    /// THREATS ROUND-PACE-1: the default unbond delay is about an hour on Base Sepolia's 0.2 s
+    /// blocks (1,800 blocks were 6 minutes there).
+    function test_ROUND_PACE_1_TheUnbondDelayIsAnHourAtFastBlocks() public view {
+        assertGe(uint256(d.defaults().unbondDelay) * 200, 3_600_000, "an hour at 0.2 s blocks");
+    }
+
     function test_DeploysOnBaseSepoliaChainId() public {
         vm.chainId(84_532);
         (, OnyxSettlement st,) = d.deploy(address(this), d.defaults());
