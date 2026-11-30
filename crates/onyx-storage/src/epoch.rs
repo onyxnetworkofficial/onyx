@@ -171,6 +171,64 @@ impl EpochAccounts {
     }
 }
 
+/// One deal's checks in one epoch: how many the deal paid for and how many proved (THREATS
+/// STOR-GAS-1: a payer reads here that fewer copies proved than it paid for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DealLine {
+    /// Deal id.
+    pub deal: u64,
+    /// Checks the deal paid for: the challenges per deal times its copies.
+    pub paid_for: u32,
+    /// Checks asked: fewer than `paid_for` when a holder is out of the shard (slashed, declined
+    /// or jailed) and no other node took its place yet.
+    pub asked: u32,
+    /// Passed.
+    pub passed: u32,
+    /// Answered with a proof that does not hold.
+    pub failed: u32,
+    /// Not answered, and reported (settled).
+    pub missed: u32,
+    /// Not answered and not reported (yet).
+    pub open: u32,
+}
+
+impl DealLine {
+    /// Fewer checks proved than the deal paid for.
+    pub fn short(&self) -> bool {
+        self.passed < self.paid_for
+    }
+}
+
+/// Every deal's line: `deals` as asked in the epoch, `status` each ask's deal and state as the
+/// contract reads it (0 open, 1 passed, 2 failed, 3 missed). A deal without asks still gets a
+/// line (every copy of it was out).
+pub fn deal_lines(
+    deals: &[DealAsk],
+    challenges_per_deal: u32,
+    status: &[(u64, u8)],
+) -> Vec<DealLine> {
+    deals
+        .iter()
+        .map(|d| {
+            let mut l = DealLine {
+                deal: d.id,
+                paid_for: challenges_per_deal.saturating_mul(u32::from(d.r)),
+                ..DealLine::default()
+            };
+            for (_, st) in status.iter().filter(|(id, _)| *id == d.id) {
+                l.asked += 1;
+                match st {
+                    1 => l.passed += 1,
+                    2 => l.failed += 1,
+                    3 => l.missed += 1,
+                    _ => l.open += 1,
+                }
+            }
+            l
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +279,47 @@ mod tests {
         assert!(!acc.record(1, 0, &stranger, Outcome::Passed(1)));
         let earned: u128 = acc.lines().iter().map(|(_, l)| l.earned).sum();
         assert_eq!(earned, 10);
+    }
+
+    #[test]
+    fn stor_gas_1_a_deal_line_counts_the_copies_that_proved() {
+        let d = |id, r| DealAsk {
+            id,
+            salt: Hash32([3; 32]),
+            shard_count: 4,
+            r,
+        };
+        // Deal 1: 2 challenges x 3 copies paid for; one holder out (5 asked), one missed
+        // and reported, one not answered and not reported. Deal 2: every check passed.
+        // Deal 3: no ask at all (every copy out).
+        let status = [
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 3),
+            (1, 0),
+            (2, 1),
+            (2, 1),
+            (2, 1),
+            (2, 1),
+            (2, 1),
+            (2, 1),
+        ];
+        let l = deal_lines(&[d(1, 3), d(2, 3), d(3, 3)], 2, &status);
+        assert_eq!(
+            l[0],
+            DealLine {
+                deal: 1,
+                paid_for: 6,
+                asked: 5,
+                passed: 3,
+                failed: 0,
+                missed: 1,
+                open: 1
+            }
+        );
+        assert!(l[0].short());
+        assert_eq!((l[1].passed, l[1].paid_for, l[1].short()), (6, 6, false));
+        assert_eq!((l[2].asked, l[2].paid_for, l[2].short()), (0, 6, true));
     }
 }

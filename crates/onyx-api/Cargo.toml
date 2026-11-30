@@ -68,6 +68,10 @@ required-features = ["http-client"]
 name = "forwarder-rehearsal"
 required-features = ["http-client"]
 
+[[example]]
+name = "facilitator-codeless-check"
+required-features = ["http-client"]
+
 # CL6 (ADR-0056): credits and the relay on a local anvil (scripts/credits-anvil.sh).
 [[example]]
 name = "credits-rehearsal"

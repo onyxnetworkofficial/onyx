@@ -4096,8 +4096,10 @@ pub async fn epoch_report(chain: &StorageChain, s: &Snapshot, e: u64) -> Result<
         slashed.insert((deal, slot, node), amount);
     }
     let mut list = Vec::new();
+    let mut states: Vec<(u64, u8)> = Vec::new();
     for a in &asks {
         let st = chain.slot_status(a.deal, e, a.slot, &a.node).await?;
+        states.push((a.deal, st));
         let k = (a.deal, a.slot, a.node);
         let o = match st {
             1 => Some(Outcome::Passed(paid.get(&k).copied().unwrap_or(0))),
@@ -4123,9 +4125,26 @@ pub async fn epoch_report(chain: &StorageChain, s: &Snapshot, e: u64) -> Result<
                    "missed": l.missed, "earned": l.earned.to_string(), "slashed": l.slashed.to_string()})
         })
         .collect();
+    // Per deal: the checks it paid for and how many proved (THREATS STOR-GAS-1). After the
+    // settle window an open check can no longer be reported: `settled` says the counts are final.
+    let settled = s.epoch > e.saturating_add(onyx_storage::SETTLE_EPOCHS);
+    let per_deal: Vec<Value> =
+        onyx_storage::epoch::deal_lines(&deals, s.params.money.challenges_per_deal, &states)
+            .iter()
+            .map(|l| deal_line_json(l, settled))
+            .collect();
     Ok(
-        json!({"epoch": e, "seed": seed.to_string(), "asks": list, "open": acc.open().len(), "lines": lines}),
+        json!({"epoch": e, "seed": seed.to_string(), "asks": list, "open": acc.open().len(),
+              "lines": lines, "settled": settled, "deals": per_deal}),
     )
+}
+
+/// One deal's line of an epoch report (THREATS STOR-GAS-1). `short`: fewer checks proved than
+/// the deal paid for; `unreported`: checks never answered whose settle window is over.
+pub fn deal_line_json(l: &onyx_storage::epoch::DealLine, settled: bool) -> Value {
+    json!({"deal": l.deal, "paid_for": l.paid_for, "asked": l.asked, "passed": l.passed,
+           "failed": l.failed, "missed": l.missed, "open": l.open,
+           "unreported": if settled { l.open } else { 0 }, "short": l.short()})
 }
 
 /// Settle every unanswered challenge of epoch `e` (after it ended, within

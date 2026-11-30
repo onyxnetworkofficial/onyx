@@ -8,9 +8,8 @@ label payee open, and missed two paid routes. Draft 3 answered that; its own sho
 that whoever sweeps a metric list chooses its split, and that a delay on label payee changes does
 not stop a payee from taking what a set earned before it was named. Draft 4 answers both (tables
 below): a list is announced and checked on chain and split only when every member is registered,
-and the label payee is fixed in the registry, so the reporter names no payee at all. It needs the
-facilitator check in "Before any code" and its gas measured, then one redeploy with the contract
-steps of the plan.
+and the label payee is fixed in the registry, so the reporter names no payee at all. The facilitator check in "Before any code" passed (2026-11-30) and its gas is
+measured; it needs one redeploy with the contract steps of the plan.
 
 ## Context
 
@@ -283,8 +282,8 @@ receipt, and the reporter's key sends `sweepMany`/`sweepList` and announces metr
 (`self_settle::ForwarderKeeper`; `rev1_a_facilitator_payment_to_a_forwarder_is_queued_for_its_sweep`,
 `rev1_the_keeper_sweeps_what_a_facilitator_paid_once`). The queue is in memory: an owed sweep lost
 in a restart leaves the payment at its forwarder for any later sweep.
-Not built yet: a facilitator-mode sweep,
-the deploy of `OnyxRevenueV3` with the new registry, and the facilitator check below.
+Not built yet: the deploy of `OnyxRevenueV3` with the new registry on Base Sepolia (it waits on
+test ETH).
 
 ## Before any code
 
@@ -292,8 +291,13 @@ the deploy of `OnyxRevenueV3` with the new registry, and the facilitator check b
    `/verify` accepts a `payTo` with no code. The first half holds (2026-11-28, on a fork of Base
    Sepolia with Circle's own USDC code): a payment authorized to an address with no code lands
    there whoever submits it, and a contract created later at that address by CREATE2 moves it on
-   (`test_Fork_ADR0069_ACodelessAddressReceivesAnAuthorizedPayment`). The facilitator half is not
-   checked yet.
+   (`test_Fork_ADR0069_ACodelessAddressReceivesAnAuthorizedPayment`). The facilitator half holds
+   too (2026-11-30, `crates/onyx-api/examples/facilitator-codeless-check.rs`, `/verify` only, no
+   token moved): the public x402.org facilitator accepted a payment of 1,000 units of Base Sepolia
+   USDC to a fresh address with no code (`isValid: true`), and in the same run refused the same
+   payment above the payer's balance (`invalid_exact_evm_insufficient_balance`) and one signed by
+   another key (`invalid_exact_evm_signature`), so it reads balances and signatures and does not
+   look at the code of `payTo`.
 2. Measure the gas of a clone, a first sweep, a later sweep, `sweepMany`, `settleTo`,
    `announceList` and `sweepList` of 16 members (done for the contract of slice 1, above). The hand estimates of review 2: about 41-45k gas
    for the clone, 80-100k for a sweep, 170-190k for a first sweep. The clone is created at its

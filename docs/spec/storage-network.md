@@ -142,6 +142,8 @@ fails when they differ from `books()` at the same block.
   SETTLE_EPOCHS`.
 - **R-STOR-10 (accounting).** For an epoch, the challenges are R-STOR-6 over every running deal;
   each ends passed (paid), failed or missed (slashed) or stays open; `onyx-storage epoch` prints it.
+  `onyx-storage copies --deal N` prints one deal's line of it: the checks the deal paid for
+  (challenges per deal times copies) and how many proved; it exits 1 when fewer did.
 - **R-STOR-11 (money).** No owner and no admin function. Tokens leave only by R-STOR-3 (refund),
   R-STOR-8 and R-STOR-9 (earnings and reporters' rewards), bond withdrawal or cancellation, and the
   treasury sweep of `slashed − rewarded − swept`. `slashed` counts slashes and registration fees.

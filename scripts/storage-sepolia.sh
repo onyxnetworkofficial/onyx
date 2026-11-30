@@ -23,6 +23,10 @@
 #   scripts/storage-sepolia.sh gas                  each node's and the payer's test ETH; exit 1 when a
 #                                                   node holds less than STORAGE_GAS_FLOOR_WEI (a node
 #                                                   that cannot pay for its answers is slashed)
+#   scripts/storage-sepolia.sh copies               for each recorded deal: how many of the checks it
+#                                                   paid for proved in the newest epoch whose settle
+#                                                   window is over; exit 1 when fewer proved (the
+#                                                   payer's notice, THREATS STOR-GAS-1)
 #   scripts/storage-sepolia.sh close                close every recorded deal that has ended (the
 #                                                   unpaid deposit goes back to the payer) and
 #                                                   withdraw each node's earnings
@@ -596,6 +600,30 @@ gas)
     fi
   done
   [ "$low" = 0 ] || { echo "gas: a node is low on test ETH: run fund --yes (it tops each node up to $fund_node_wei wei)" >&2; exit 1; }
+  ;;
+copies)
+  # The payer's notice (THREATS STOR-GAS-1): fewer proving copies than a deal paid for (a node out
+  # of gas, a miss nobody reported, a holder slashed out of a shard) shows here, per deal. A read
+  # that fails is named apart from a deal that came up short; both exit 1. Nothing is sent.
+  need_contract
+  short=0
+  for k in $(python3 -I -c 'import json,sys; print(" ".join(sorted(k for k in json.load(open(sys.argv[1])) if k.startswith("deal_"))))' "$state"); do
+    id=$(get "$k")
+    whole "the recorded deal id $k" "$id"
+    if out=$("$bin/onyx-storage" copies $(common) --deal "$id" 2>&1); then
+      printf '%s\n' "$out" | scrub
+      echo "${k#deal_} (deal $id): ok"
+    elif grep -q 'paid checks of epoch' <<<"$out"; then
+      printf '%s\n' "$out" | scrub
+      echo "${k#deal_} (deal $id): SHORT"
+      short=1
+    else
+      printf '%s\n' "$out" | scrub | tail -3
+      echo "${k#deal_} (deal $id): READ FAILED"
+      short=1
+    fi
+  done
+  [ "$short" = 0 ] || { echo "copies: a deal proved fewer copies than it paid for, or could not be read" >&2; exit 1; }
   ;;
 close)
   need_contract

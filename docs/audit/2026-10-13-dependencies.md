@@ -149,6 +149,11 @@ refused: one list, by GHSA id.
 | GHSA-gcqx-w48m-w2h4 (low) | `deepmerge` 4.3.1, through `@sveltejs/vite-plugin-svelte` | build time only, merges the plugin's own config; not in the built site (DEP-4) | 2026-12-01 |
 | GHSA-fc5q-39xc-vjpf (high, CVE-2026-112366) | `picomatch` 4.0.7, through `vite` (directly, and through `tinyglobby` and `fdir`) and `svelte-check` (through `fdir`) | build time only, see below (DEP-5) | 2026-12-01 |
 
+Re-check 2026-11-30 (READINESS A26): the GitHub Advisory Database shows both advisories as
+withdrawn (GHSA-gcqx-w48m-w2h4 on 2026-11-16, GHSA-fc5q-39xc-vjpf on 2026-11-18), and `pnpm audit`
+of `apps/web` with no ignored id finds no advisory. Both ids are out of `ignoreGhsas` and
+`auditExceptions`, so the table above is history: the gate ignores nothing now.
+
 GHSA-fc5q-39xc-vjpf, read on 2026-11-17 from the GitHub Advisory Database
 (https://github.com/advisories/GHSA-fc5q-39xc-vjpf) and `pnpm audit`: `picomatch` through 4.0.7
 takes exponential time when it compiles and runs a single-branch repeated extglob such as `+(*)`

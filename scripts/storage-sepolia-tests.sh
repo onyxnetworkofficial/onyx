@@ -136,6 +136,12 @@ register)
   printf 'NODE_ID=0x%064d\n' "$(wc -l <"$FAKE_CALLS/sent.log")" ;;
 deal) echo DEAL_ID=7 ;;
 close | withdraw) echo done ;;
+copies)
+  case "${FAKE_COPIES:-ok}" in
+  ok) echo '{"deal": 7, "paid_for": 6, "passed": 6, "short": false}' ;;
+  short) echo '{"deal": 7, "paid_for": 6, "passed": 4, "short": true}'; echo "deal 7: 4 of 6 paid checks of epoch 9 proved"; exit 1 ;;
+  *) echo "eth_call: HTTP 429 Too Many Requests"; exit 1 ;;
+  esac ;;
 exit | withdraw-bond)
   # ... --node ID: the contract's rules for the node's file ("STATUS BOND REMOVED_FROM").
   id=
@@ -499,6 +505,17 @@ rm -f "$t/calls/logs-failed"
 FAKE_LOGS_FAIL_ONCE=1 run "register tries a lost log answer once more" 0 "n3 NODE_ID=0x" register
 [ -f "$t/calls/logs-failed" ] && ok "  ... one log read was lost and read again" || bad "the lost log read was not made"
 rm -f "$t/calls/logs-failed"
+
+# THREATS STOR-GAS-1 (2026-11-30): the payer's notice. Each recorded deal's proving copies are read;
+# a deal that came up short, and a read that failed, are named apart and exit 1. Nothing is sent.
+fresh
+printf '{"contract": "0x%040d", "block": "990", "deal_0xab": "7"}\n' 9 >"$state"
+run "copies with every paid check proved passes" 0 "0xab (deal 7): ok" copies
+[ "$(sort -u "$t/calls/sent.log")" = "onyx-storage copies" ] && ok "  ... only the copies read ran" || bad "copies ran: $(sort -u "$t/calls/sent.log" | tr '\n' ' ')"
+FAKE_COPIES=short run "copies names a deal with fewer proving copies" 1 "0xab (deal 7): SHORT" copies
+FAKE_COPIES=fail run "copies names a read that failed apart from a short deal" 1 "0xab (deal 7): READ FAILED" copies
+printf '{"contract": "0x%040d", "block": "990", "deal_0xab": "x7"}\n' 9 >"$state"
+run "copies stops on a recorded deal id that is not a number" 1 "the recorded deal id deal_0xab is not a whole number" copies
 
 if [ "$fails" != 0 ]; then
   echo "STORAGE-SEPOLIA TESTS FAILED ($fails)" >&2

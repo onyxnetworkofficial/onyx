@@ -21,6 +21,7 @@
 //! onyx-storage sweep                                        # slashes to the treasury
 //! onyx-storage books         [--replay yes]                 # every flow, and the conservation check (yes: also rebuilt from the events)
 //! onyx-storage epoch         [--epoch E] [--since-block N]  # who was asked for what, passed, failed, missed, paid, slashed
+//! onyx-storage copies        --deal N [--epoch E] [--since-block N]   # how many paid checks of a deal proved; exit 1 when fewer
 //! onyx-storage declines                                    # declines and slashes per node and per deal (ADR-0060 amendment 2 item 1)
 //! onyx-storage read          --deal N --from K --to K [--since-block N]   # rows from any replica, checked; fails over
 //! onyx-storage prove         --deal N --slot S --node 0x… --dir DIR [--since-block N]   # answer calldata from the publisher's files (test tool)
@@ -84,7 +85,7 @@ use std::time::Duration;
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: onyx-storage <register|status|deal|seed|settle|withdraw|exit|withdraw-bond|decline|close|sweep|books|epoch|declines|read|prove> --rpc URL --contract 0x… [options]\n\
+const USAGE: &str = "usage: onyx-storage <register|status|deal|seed|settle|withdraw|exit|withdraw-bond|decline|close|sweep|books|epoch|copies|declines|read|prove> --rpc URL --contract 0x… [options]\n\
 see the header of crates/onyx-node/src/bin/onyx-storage.rs or docs/ops/storage-node.md";
 
 struct Opts(BTreeMap<String, String>);
@@ -789,8 +790,61 @@ async fn run(cmd: &str, o: &Opts) -> Res<()> {
             println!("{:#}", epoch_report(&c, &s, e).await?);
             Ok(())
         }
+        "copies" => copies(o).await,
         _ => Err(format!("unknown command {cmd}")),
     }
+}
+
+/// The payer's notice (THREATS STOR-GAS-1): how many of a deal's paid checks proved in an epoch,
+/// by default the newest one whose settle window is over (its counts are final). Exit 1 when fewer
+/// checks proved than the deal paid for, or no check ran in an epoch the deal was open (no seed).
+async fn copies(o: &Opts) -> Res<()> {
+    o.only(&["deal", "epoch", "since-block"])?;
+    let c = chain(o)?;
+    let deal: u64 = o.num("deal")?;
+    let now = c.current_epoch().await?;
+    let e: u64 = match o.opt("epoch") {
+        Some(v) => v.parse().map_err(|_| "--epoch must be a number")?,
+        None => now
+            .checked_sub(onyx_storage::SETTLE_EPOCHS + 1)
+            .ok_or("no epoch has a closed settle window yet")?,
+    };
+    if e >= now {
+        return Err(format!(
+            "--epoch {e} has not ended (the epoch now is {now})"
+        ));
+    }
+    let info = c.deal_info(deal).await?;
+    if !(info.start_epoch <= e && e < info.end_epoch) {
+        println!(
+            "{:#}",
+            json!({"deal": deal, "epoch": e, "open": false, "short": false,
+                   "note": format!("deal {deal} runs from epoch {} to {}", info.start_epoch, info.end_epoch)})
+        );
+        return Ok(());
+    }
+    let span = Epochs::Span(e.saturating_sub(1), e);
+    let s = view(o, &c, span, false, ExclScope::Slots).await?;
+    let r = epoch_report(&c, &s, e).await?;
+    let line = r["deals"]
+        .as_array()
+        .and_then(|d| d.iter().find(|x| x["deal"] == json!(deal)))
+        .cloned();
+    let mut v = match line {
+        Some(l) => l,
+        None => json!({"deal": deal, "paid_for": null, "asked": 0, "passed": 0, "short": true,
+                       "note": "no seed recorded for the epoch: no copy was checked"}),
+    };
+    v["epoch"] = json!(e);
+    v["settled"] = r["settled"].clone();
+    println!("{v:#}");
+    if v["short"] == json!(true) {
+        return Err(format!(
+            "deal {deal}: {} of {} paid checks of epoch {e} proved",
+            v["passed"], v["paid_for"]
+        ));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
