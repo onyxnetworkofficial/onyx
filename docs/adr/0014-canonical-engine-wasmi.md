@@ -22,7 +22,8 @@ assumption is the one our reproducer breaks, and Stylus needed a native-overflow
    - fuel counted on wasm bytecode; `CompilationMode::Eager` (lazy modes charge fuel on first use);
    - `floats(false)` plus our validator allowlist; `portable-dispatch` so the interpreter loop does
      not rely on compiler tail calls (native stack).
-2. `HOST_ID = "onyx-host.0.5.0.wasmi.2.0.0"` names this engine; `RuntimeProfile.host` pins it.
+2. `HOST_ID = "onyx-host.0.5.0.wasmi.2.0.0"` names this engine; `RuntimeProfile.host` pins it. (Since
+   2026-12-02 `"onyx-host.0.6.0.wasmi.2.0.5"`: the amendment below.)
 3. wasmtime 49.0.6 (was 49.0.2; bumped 2026-10-14 to 49.0.3 for RUSTSEC-2026-0353..0357, 2026-10-20 to 49.0.4 for RUSTSEC-2026-0378/0379, 2026-10-30 to 49.0.5 for RUSTSEC-2026-0422/0423, 2026-11-19 to 49.0.6 for RUSTSEC-2026-0571..0573) stays as `fast::FastHost` with **Cranelift `OptLevel::None`**, the call-depth
    instrumentation and the frame-slot bound. Its results are advisory: they are never committed, and
    its fuel numbers differ from wasmi's. Tests require both engines to agree on outcome and leaves.
@@ -48,7 +49,26 @@ assumption is the one our reproducer breaks, and Stylus needed a native-overflow
 - Root and rows of the golden run were identical on wasmtime and wasmi; only the shard id changed
   (it hashes the runtime profile, which names the engine).
 
-## Amendment (2026-11-19, decided 2026-12-01): the move off wasmi 2.0.0
+## Amendment (2026-11-19, decided 2026-12-01, built 2026-12-02): the move off wasmi 2.0.0
+**Built (2026-12-02): `wasmi` and `wasmi_core` 2.0.5, `HOST_ID = "onyx-host.0.6.0.wasmi.2.0.5"`.**
+2.0.5 came out on 2026-12-02, after the decision named 2.0.4. It is taken instead because the host
+id changes once either way, and 2.0.5 adds two fixes against hostile modules: deeply nested constant
+expressions no longer overflow the native stack (before, they aborted the process, even when only
+dropping a module), and `global.get` of an immutable global no longer re-evaluates its initializer
+(translation time grew with the initializer's length times the reads). Done: steps 1 (the pin in
+`crates/onyx-recipe-host` and both lock files), 2 (the new host id, and its literal copies in
+`onyx-core`, the registry vectors and the settlement contract test), 3 (golden files and vectors
+blessed: every root, row, input hash and recipe id is the same; only the fuel numbers (123,974 to
+124,782; 738,953,128 to 741,868,661; 755,434,559 to 758,375,753: the same numbers as the 2.0.1 and
+2.0.4 trials) and what derives from the shard id (shard ids, the runtime hash, and the settlement
+vectors' seed, tag and validator draws) changed), 4 (the comparison with wasmtime runs in the same
+tests: `host::ok_run_is_byte_identical_across_runs_compilation_modes_and_threads`,
+`host::depth_boundary_identical_on_both_engines`) and 6 (no `deny.toml` exception is left; THREATS
+DEP-6 FIXED). The test that refused typed blocks while 2.0.0 was pinned is removed. Step 5 (record
+the published windows again under the new host id) goes with the batched redeploy: the site's
+reruns compare roots, which are unchanged, and show the fuel of the visitor's own run; the fuel
+numbers stored in the published windows stay the old engine's until then.
+
 **Decision (2026-12-01): move to `wasmi` and `wasmi_core` 2.0.4, as the first step of the batched
 redeploy** (docs/hardening-plan.md steps 1 to 4), not before. Why:
 - 2.0.4 is the release to move to: 2.0.0, 2.0.1 and 2.0.2 are yanked, and 2.0.2 already holds the

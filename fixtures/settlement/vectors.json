@@ -688,20 +688,20 @@
     ],
     "ratePpm": 500000,
     "round": 12,
-    "seed": "0x7f192d62e7c794658728a04c8d1493fa03753b448981a7a5a5731762fd5511e5",
-    "shard": "0xacbcbfa203b99d9cba691cc1958b3c6563f04f8eab94db5a0402597b1ca34244",
+    "seed": "0x38de5f2f31facc0c500e7cd533b4e5b5324a3acd06a4df72e578e9000bea564d",
+    "shard": "0xcd51aa129e47e73505e6fe6d50401a96e9cd3dd6f402127a57b9cb362456f709",
     "shards": [
-      "0xacbcbfa203b99d9cba691cc1958b3c6563f04f8eab94db5a0402597b1ca34244"
+      "0xcd51aa129e47e73505e6fe6d50401a96e9cd3dd6f402127a57b9cb362456f709"
     ],
-    "tag": "0xececf303e151df0d35cd9b47d8ebbf60f26a63bf2f7d91281105018516b2223f",
+    "tag": "0x9460eae88c14e3fa963e20f53ae95e0cb43b1a175156f7e2e13594dfe776b5d2",
     "tasks": [
       [
         false,
+        true,
+        false
+      ],
+      [
         false,
-        false
-      ],
-      [
-        true,
         true,
         false
       ],
@@ -713,7 +713,7 @@
       [
         true,
         true,
-        true
+        false
       ]
     ],
     "validators": [

@@ -47,7 +47,7 @@ abstract contract OnyxSettlementFixture is Test {
     OnyxCommit.CommitmentFields internal fields;
     bytes[] internal rows;
     /// Borsh `RuntimeProfile` the fixture shard commits to (its keccak is `fields.runtimeHash`):
-    /// abi 1, host "onyx-host.0.5.0.wasmi.2.0.0", fuel 4e9, 64 MiB, 1 MiB output, depth 1024.
+    /// abi 1, host "onyx-host.0.6.0.wasmi.2.0.5", fuel 4e9, 64 MiB, 1 MiB output, depth 1024.
     bytes internal runtimeBytes;
 
     /// Little-endian `n`-byte encoding of `v`.
@@ -60,7 +60,7 @@ abstract contract OnyxSettlementFixture is Test {
 
     /// Borsh `RuntimeProfile` with the fixture's fields and fuel limit `fuel`.
     function _runtimeBorsh(uint64 fuel) internal pure returns (bytes memory) {
-        bytes memory host = bytes("onyx-host.0.5.0.wasmi.2.0.0");
+        bytes memory host = bytes("onyx-host.0.6.0.wasmi.2.0.5");
         return abi.encodePacked(
             _leBytes(1, 4),
             _leBytes(host.length, 4),

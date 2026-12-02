@@ -38,9 +38,9 @@ pub mod fast;
 
 /// Host build id. Must equal `RuntimeProfile.host` for a run to be accepted,
 /// so a dispute always recomputes with the same engine build (R-DRAW-1, R-DET-4).
-/// Names the canonical engine: wasmi 2.0.0 with eager translation and
+/// Names the canonical engine: wasmi 2.0.5 with eager translation and
 /// portable dispatch.
-pub const HOST_ID: &str = "onyx-host.0.5.0.wasmi.2.0.0";
+pub const HOST_ID: &str = "onyx-host.0.6.0.wasmi.2.0.5";
 
 /// Maximum frame slots per function: params + locals + the deepest operand
 /// stack the validator sees anywhere in the body. Bounds wasmi's value-stack

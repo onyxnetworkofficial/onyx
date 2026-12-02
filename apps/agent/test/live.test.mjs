@@ -5,10 +5,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
 
 const { ONYX_AGENT_FREE_URL: FREE, ONYX_AGENT_PAID_URL: PAID, ONYX_CHECK_BIN: BIN } = process.env;
 const skip = !(FREE && PAID && BIN) && 'set ONYX_AGENT_FREE_URL, ONYX_AGENT_PAID_URL and ONYX_CHECK_BIN (scripts/agent-smoke.sh)';
-const SHARD = '0xacbcbfa203b99d9cba691cc1958b3c6563f04f8eab94db5a0402597b1ca34244';
+// The demo API's test-label shard. Its id holds the engine id (HOST_ID), so it is read from the golden
+// file the engine tests bless, not copied here: a copy went stale when the engine moved (2026-12-02).
+// Read only when the live part runs: the public tree has no label-derived golden file.
+const SHARD = skip
+	? ''
+	: JSON.parse(
+			readFileSync(new URL('../../../fixtures/golden/btc-entity-balance-921080-921082.json', import.meta.url), 'utf8'),
+		).shard_id;
 
 /** Start the MCP server as a child process; `rpc(method, params)` sends one request. */
 function mcp(apiUrl) {

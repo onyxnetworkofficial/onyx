@@ -45,7 +45,7 @@ fn specs() -> Vec<ShardSpec> {
         recipe: Some(keccak256(b"btc_entity_balance.wasm")),
         runtime: Some(RuntimeProfile {
             abi_version: 1,
-            host: "onyx-host.0.5.0.wasmi.2.0.0".into(),
+            host: "onyx-host.0.6.0.wasmi.2.0.5".into(),
             fuel_limit: 4_000_000_000,
             max_memory_bytes: 64 << 20,
             max_output_bytes: 1 << 20,

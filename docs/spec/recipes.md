@@ -232,7 +232,7 @@ the registry and versioning. Decision record: ADR-0004.
     `effectiveGasPrice`, `blobGasPrice`, `blobGasUsed` and `contractAddress` must equal what the
     hashed bytes give; an unknown header field or transaction type is refused.
 - Host (`crates/onyx-recipe-host`): `Host::run(id, wasm, input, profile) -> RunResult | HostError`.
-  Canonical engine: wasmi 2.0.0 (ADR-0014); `fast::FastHost` (wasmtime, optimizer off) is advisory.
+  Canonical engine: wasmi 2.0.5 (ADR-0014; 2.0.0 until 2026-12-02); `fast::FastHost` (wasmtime, optimizer off) is advisory.
 - Registry (M6): onchain `registerRecipe(recipeId, uri)`; the WASM is fetched from the URI and hash-checked.
 
 ## Determinism profile
