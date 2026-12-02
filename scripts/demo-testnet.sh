@@ -111,7 +111,9 @@ cleanup() {
   [ -n "$driver_pid" ] && kill "$driver_pid" 2>/dev/null || true
   [ -n "$anvil_pid" ] && { kill "$anvil_pid" 2>/dev/null; wait "$anvil_pid" 2>/dev/null; } || true
   rm -rf "$work"
-  [ -n "$states" ] && rm -rf "$states"
+  # if/fi, not `&&`: on testnet there are no states, and a false test here made every passing
+  # testnet run exit 1 under set -e (2026-12-02, THREATS OPS-TRAP-1; scripts/check-exit-traps.py).
+  if [ -n "$states" ]; then rm -rf "$states"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -169,11 +171,25 @@ if [ "$mode" = fork ]; then
     mkdir -p "$states_root"
     states=$(mktemp -d "$states_root/run-XXXXXX")
     free_gb=$(df -BG --output=avail "$states" | tail -1 | tr -dc '0-9')
-    [ "${free_gb:-0}" -ge 80 ] || { echo "only ${free_gb} GB free under $states_root; a fork run needs about 30 GB for anvil's states (keep 50 GB spare)" >&2; exit 1; }
+    # 2026-12-02: the dispute round mines ~84,000 empty blocks and the states peaked at 66 GB
+    # (THREATS OPS-DISK-1): start only with 120 GB free, and stop the fork when less than
+    # ONYX_ANVIL_MIN_FREE_GB (20) is left while it runs, so a run never fills the disk.
+    [ "${free_gb:-0}" -ge 120 ] || { echo "only ${free_gb} GB free under $states_root; a fork run needs about 70 GB for anvil's states (keep 50 GB spare)" >&2; exit 1; }
     (cd "$work" && exec "$FOUNDRY_BIN/anvil" --fork-url "$FORK_SOURCE" --port "$RPC_PORT" \
       --accounts 1 --silent --config-out "$work/anvil.json" \
       --max-persisted-states 150000 --cache-path "$states") &
     anvil_pid=$!
+    # Disk watch: stopping anvil fails the driver, and the cleanup above removes the states.
+    (min=${ONYX_ANVIL_MIN_FREE_GB:-20}
+     while kill -0 "$anvil_pid" 2>/dev/null; do
+       left=$(df -BG --output=avail "$states" 2>/dev/null | tail -1 | tr -dc '0-9')
+       if [ -n "$left" ] && [ "$left" -lt "$min" ]; then
+         echo "only ${left} GB free under $states_root (below $min): stopping the fork so its states do not fill the disk" >&2
+         kill "$anvil_pid" 2>/dev/null
+         break
+       fi
+       sleep 10
+     done) &
   fi
   for _ in $(seq 100); do
     castw chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break

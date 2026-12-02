@@ -9,14 +9,22 @@ its first payment); an observation read pays the contract itself. The same
 driver as [demo-local.md](demo-local.md), with `--mode fork|testnet`. Testnet only: the driver
 refuses anything but Base Sepolia (84532) or a local anvil fork of it.
 
-## 1. Rehearse on a fork (no funds, nothing broadcast; about 1 minute after the build)
+## 1. Rehearse on a fork (no funds, nothing broadcast; about 45 minutes, up to 70 GB of disk)
 ```sh
 scripts/demo-testnet.sh fork --dispute
 ```
 anvil forks Base Sepolia in memory (`ONYX_FORK_RPC`, default https://sepolia.base.org, read only),
 so the run uses the real USDC bytecode and real EIP-3009 signatures. The deployer is anvil's first
 dev key; before the round the driver sets its balance to exactly the planned post-deploy budget,
-so a passing run shows the plan suffices. Customer USDC is minted inside the fork by pranking
+so a passing run shows the plan suffices.
+
+Time and disk (2026-12-02, windows sized for 0.2 s blocks): a `--dispute` fork run takes about
+45 minutes, because anvil mines about 84,000 empty blocks before the reserve round and again
+before the dispute round, and it keeps those states on disk under `ONYX_ANVIL_STATES` (default
+`~/.cache/onyx-anvil-states`): they peaked at 66 GB. The script starts only with 120 GB free
+there, stops the fork when less than `ONYX_ANVIL_MIN_FREE_GB` (20) is left, and removes the
+states at the end, also after a failure (THREATS OPS-DISK-1). Give a wrapper's timeout at
+least 90 minutes. Customer USDC is minted inside the fork by pranking
 Circle's master minter. Gated test: `ONYX_DEMO_FORK=1 cargo test --release -p onyx-source-btc
 --test demo_local` (after `cargo build --release -p onyx-source-btc --example demo-local`).
 
@@ -63,6 +71,18 @@ about 9 blocks apart through the public node, and the 80-block verdict window cl
 that; dispute panels get 60 blocks per phase and the challenge window 200 (`round_cfg` in
 `examples/demo-local.rs`); fork runs passed with them first.
 Its export is what the hosted API serves ([site-hosting.md](site-hosting.md) "API").
+
+Result of the batched redeploy run on 2026-12-02 (testnet, `--dispute --export-node`, solc 0.8.39,
+engine wasmi 2.0.5, windows for 0.2 s blocks): every step passed (deploy, round 1 with 3 of 3
+verdicts Agree, the reserve round, the self-settled and standard-facilitator sales, the dispute
+decided for the true root by a panel of 3, the reserve sale and the forged-base refusal); 184
+transactions, 47.5 million L2 gas, 0.000284 ETH on L2 plus 0.001073 ETH of L1 data fees, 76
+minutes. The fork rehearsal before it passed too (204 transactions, about 45 minutes). The script
+then exited 1 (THREATS OPS-TRAP-1, fixed). The budget check refused the first start: the L1 data
+fee bound had risen from 2.4e12 to 9.0e12 wei a transaction within an hour, so the deployer
+needed 0.0134 ETH; check `--plan` right before the run. The hosted node stays on the previous
+deployment until its level-2 stores and track record exist on the new registry (the node refuses
+a store that names another registry), then it moves in one deploy.
 
 Result with the reserve round on 2026-10-13 (fork, live blocks, `--dispute --sweep`, branch
 reserve-live, three runs): REHEARSAL PASSED each time; 171-180 transactions (176-185 sent with

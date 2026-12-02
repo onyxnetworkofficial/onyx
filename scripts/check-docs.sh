@@ -35,6 +35,9 @@ python3 -I scripts/check-caddy-headers.py --self-test || fail=1
 # The compiler's reviewed known bugs: the file's form and the check's own self-test, offline
 # (scripts/check-deps.sh checks the pinned version against solc's list when online; THREATS DEP-7).
 python3 -I scripts/check-solc-bugs.py --self-test || fail=1
+# An EXIT trap must not turn a script's exit status into 1 under set -e (THREATS OPS-TRAP-1).
+python3 -I scripts/check-exit-traps.py --self-test || fail=1
+python3 -I scripts/check-exit-traps.py || fail=1
 # Every file the server's release build reads at compile time (include_str! and the like) is in
 # the Docker build context's allowlist, .dockerignore (THREATS DOCKER-CTX-1; no Docker needed).
 python3 -I scripts/check-docker-context.py || fail=1
