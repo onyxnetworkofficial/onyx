@@ -24,15 +24,19 @@ Checked for every table row whose first cell is a threat ID:
   4. A cited test exists (R-CLAIM-1): every backticked `path::name` or `test_*` outside a TODO
      names a `fn`/`function`/`mod` in the code. Types and fields (`Type::field`), whole modules
      (`x::tests`, `x::*`) and old names given as "was `...`" or "old `...`" are not checked.
+  5. A dated acceptance expires: a status "ACCEPTED until YYYY-MM-DD" fails from the day after
+     that date (UTC) until the row is reviewed again (a new date and its reason) or fixed. Before
+     this rule a review date passed unseen for 19 days (THREATS DEP-1, DEP-7).
 Run from the repo root (scripts/check-docs.sh calls it). Exit 1 with one line per problem.
   --self-test   plant bad rows (fake citations, bare ACCEPTED, missing docs path, stale TODO,
-                duplicate ID) in a copy of the real file and require each to fail.
+                duplicate ID, an expired acceptance) in a copy of the real file and require each to fail.
 """
 import functools
 import os
 import re
 import subprocess
 import sys
+import time
 
 THREATS = "THREATS.md"
 ROADMAP = "ROADMAP.md"
@@ -362,6 +366,10 @@ def check(lines, code, open_ms, done_ms, legacy, legacy_base):
         if up.startswith("ACCEPTED") and not accepted_with_reason(status, mitigation):
             problems.append(f"THREATS.md:{n}: {rid} is ACCEPTED without a reason")
             continue
+        until = re.match(r"ACCEPTED until (\d{4}-\d{2}-\d{2})\b", status, re.I)
+        if until and until.group(1) < time.strftime("%Y-%m-%d", time.gmtime()):
+            problems.append(f"THREATS.md:{n}: {rid} was ACCEPTED until {until.group(1)}: review it again (a new date and the reason) or fix it")
+            continue
         if "docs-only:" in status and not docs_only_ok(status):
             problems.append(f"THREATS.md:{n}: {rid} names a docs-only path that does not exist")
             continue
@@ -408,12 +416,14 @@ def self_test(code, open_ms, done_ms, legacy, legacy_base):
         "duplicate ID": "| T-MERK-1 | Any | Low | x | y | FIXED: `onyx-merkle::root_binds_count_and_order` |",
         "planned test only": "| ZZ-1 | Any | Low | x | y | FIXED. TODO L2: `onyx-merkle::root_binds_count_and_order` |",
         "script not naming the row": "| ZZ-1 | Any | Low | x | y | FIXED: `scripts/check-secrets.sh` |",
+        "expired acceptance": "| ZZ-1 | Any | Low | x | y | ACCEPTED until 2000-01-01: testnet only, no money moves; reviewed then |",
         "row split by a line break": "| ZZ-1 | Any | Low | x | y | FIXED: `onyx-merkle::root_binds_count_and_order` and\nmore text |",
     }
     good = {
         "real test": "| ZZ-1 | Any | Low | x | y | FIXED: `onyx-merkle::root_binds_count_and_order` |",
         "real e2e": '| ZZ-1 | Any | Low | x | y | FIXED: e2e "explorer: live headers pass" |',
         "accepted with reason": "| ZZ-1 | Any | Low | x | y | ACCEPTED: testnet only, no money moves; reopen before mainnet |",
+        "dated acceptance": "| ZZ-1 | Any | Low | x | y | ACCEPTED until 2999-01-01: testnet only, no money moves; review by then |",
         "docs-only real path": "| ZZ-1 | Any | Low | x | y | FIXED docs-only: docs/ops/secrets.md |",
     }
     fails = 0

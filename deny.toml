@@ -16,10 +16,11 @@ yanked = "deny"
 # bump changes what a recipe run costs and is a protocol change, not a dependency update
 # (docs/READINESS.md A35, THREATS T-ENGINE-2). Until that upgrade is done the yanked pin stays:
 # the engine runs only the repository's own recipes, each checked against its vectors and against
-# wasmtime. Reviewed 2026-11-19; decide again by 2026-12-03.
+# wasmtime. Reviewed 2026-11-19. Decided 2026-12-01 (ADR-0014 amendment): move to 2.0.4 as the
+# first step of the batched redeploy; re-check by 2027-01-15, or at once on a RustSec advisory.
 ignore = [
-    { crate = "wasmi@2.0.0", reason = "canonical engine pinned by ADR-0014; the upgrade is a protocol change (READINESS A35); re-check by 2026-12-03" },
-    { crate = "wasmi_core@2.0.0", reason = "same pin as wasmi 2.0.0 (READINESS A35); re-check by 2026-12-03" },
+    { crate = "wasmi@2.0.0", reason = "canonical engine pinned by ADR-0014; the move to 2.0.4 comes with the batched redeploy (READINESS A35); re-check by 2027-01-15" },
+    { crate = "wasmi_core@2.0.0", reason = "same pin as wasmi 2.0.0 (READINESS A35); re-check by 2027-01-15" },
 ]
 
 [licenses]

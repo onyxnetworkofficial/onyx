@@ -48,8 +48,25 @@ assumption is the one our reproducer breaks, and Stylus needed a native-overflow
 - Root and rows of the golden run were identical on wasmtime and wasmi; only the shard id changed
   (it hashes the runtime profile, which names the engine).
 
-## Amendment (planned, 2026-11-19): the move off wasmi 2.0.0
-Not decided yet; decide again by 2026-12-03 (READINESS A35).
+## Amendment (2026-11-19, decided 2026-12-01): the move off wasmi 2.0.0
+**Decision (2026-12-01): move to `wasmi` and `wasmi_core` 2.0.4, as the first step of the batched
+redeploy** (docs/hardening-plan.md steps 1 to 4), not before. Why:
+- 2.0.4 is the release to move to: 2.0.0, 2.0.1 and 2.0.2 are yanked, and 2.0.2 already holds the
+  three translation fixes this plan waited for, so 2.0.3 and 2.0.4 have them; 2.0.4 adds fixes for
+  instantiating malformed modules. A trial with 2.0.4 (2026-11-30, every workspace test, `HOST_ID`
+  unchanged) gave the same result as the 2.0.1 trial: every root and row the same, only the fuel of
+  the three golden tests different, by the same numbers.
+- Nothing live runs the engine today: the node and the publishing tools do not run recipes; the
+  engine runs in the tests, the export tools and the site's in-browser checker. A new `HOST_ID`
+  changes every shard id, so the move belongs with the next recorded runs (step 5 below), which
+  the batched redeploy makes anyway; moving now would split the published windows and the
+  recorded runs between two host ids for nothing.
+- Until then the yanked pin stays a dated exception (THREATS DEP-6), re-checked by 2027-01-15, or
+  at once if a RustSec advisory names `wasmi` 2.0.0, or if a recipe starts to use a block with
+  parameters or several results (the kind 2.0.0 translates wrongly; today's recipes give the same
+  roots on 2.0.0 and 2.0.4).
+- No shard is dropped from storage today (the node keeps every row batch; ADR-0052's cold tier is
+  not used), so the new `HOST_ID` loses no rows (THREATS DA-CODE-1).
 - Why: 2.0.0 was yanked when 2.0.1 came out (2026-11-17). The pin stays as a dated exception (THREATS DEP-6).
 - Measured (trial, this repository at `cd37ca61` with `wasmi` and `wasmi_core` at `=2.0.1`, every workspace test,
   `HOST_ID` left as it is): everything passes but three golden tests in `adapters/source-btc`

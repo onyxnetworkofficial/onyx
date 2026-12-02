@@ -279,6 +279,8 @@ to run if its target were below the bond, and fails if a node is still short aft
    'c(address,address,address,uint64,uint128,uint128,uint128,uint32,uint32,uint32)' <the ten
    values in the order of params()>)` and `forge verify-contract <reader address>
    src/OnyxStorageAnchor.sol:OnyxStorageAnchor --chain 84532` (no constructor arguments).
+   The live v4 contracts (deployed 2026-11-19) were built with solc 0.8.30, before the move to
+   0.8.39 (ADR-0005 amendment): add `--compiler-version v0.8.30+commit.73712a01` for them.
 4. The node's settings need no hand edit: `install` wrote the new contract, node id and block.
    The node's saved log file is named by contract address, so v3's and v4's do not mix. The v3
    shard files stay on disk: never delete shard files by hand.

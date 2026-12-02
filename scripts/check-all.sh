@@ -44,6 +44,10 @@ side_by_side() {
   sbs_dir=
   return "$rc"
 }
+# A build folder made by another compiler keeps the old artifacts at the paths the scripts read
+# (THREATS DEP-8): remove it before any contract build.
+python3 -I scripts/check-forge-artifacts.py --clean
+python3 -I scripts/check-forge-artifacts.py --self-test
 # The gas regression check (see below, where its result is read) rebuilds every contract, about
 # five minutes on one core: it starts now and runs beside the Rust stages. The gas profile has its
 # own out-gas and cache-gas folders, so the default-profile builds in between never touch it.

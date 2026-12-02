@@ -3,6 +3,8 @@
 #   cargo deny: licenses, bans and sources always (offline); RustSec advisories
 #               when the advisory database can be fetched.
 #   pnpm audit: apps/web against the npm advisory database, when online and pnpm exists.
+#   solc bugs:  the pinned compiler's known bugs from solc's own list, when online; each needs a
+#               reviewed line (scripts/check-solc-bugs.py, contracts/solc-bugs-reviewed.txt).
 #               Reviewed advisories are ignored by id, each one time-boxed (see "Reviewed npm advisories" below).
 # Fails on any new advisory, licence outside deny.toml, banned crate or unknown source.
 # Offline: the network checks are skipped with a message; the offline ones still run.
@@ -93,6 +95,17 @@ for b in bad:
     print(f"deps: npm advisory exception: {b}")
 sys.exit(1 if bad else 0)
 PY
+
+# solc's own list of known compiler bugs (THREATS DEP-1, DEP-7): every bug it names for the compiler
+# that contracts/foundry.toml pins needs a reviewed line in contracts/solc-bugs-reviewed.txt.
+solc_list=$(mktemp)
+if curl -fsS --max-time 20 -A onyx-dev -o "$solc_list" \
+    https://raw.githubusercontent.com/ethereum/solidity/develop/docs/bugs_by_version.json 2>/dev/null; then
+  python3 -I scripts/check-solc-bugs.py --self-test "$solc_list" || { rm -f "$solc_list"; exit 1; }
+else
+  echo "deps: offline, solc known-bug list SKIPPED"
+fi
+rm -f "$solc_list"
 
 if ! command -v pnpm >/dev/null; then
   echo "deps: pnpm missing, apps/web npm audit SKIPPED"

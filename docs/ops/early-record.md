@@ -210,6 +210,11 @@ and that file (steps 1 and 2); neither is in the repository before then.
    `cargo run -p onyx-level2 --example test-gas -- send --rpc https://sepolia.base.org --from-key <an operator test key file> --to <address> --wei 100000000000000`
    prints what it would send; add `--yes` to send. It reads the key file in its own process, sends
    only on Base Sepolia, at most 0.001 test ETH at a time, and never more than half of what the sender holds after the fee.
+   Keep the key above about 0.00003 test ETH, and watch it: an anchor spends about 0.0000015,
+   but the chain node refuses it unless the key holds the gas times the anchor's fee cap (about
+   0.0000117 on 2026-12-02). On 2026-12-02 the key ran down to 0.0000071 with no warning, the
+   day's anchor was refused (exit 7) and the day was published about 14 hours late (THREATS
+   EARLY-23). The operator's alert job now warns below 0.00003.
 5. **The exclusions.** Put the address in `deploy/early-record/exclusions.json` as
    `"record_publisher": {"address": "0x...", "from_day": "<the first day not built yet>"}`
    (a `from_day` after the last built day, so earlier days keep their bytes).
@@ -323,7 +328,7 @@ keeps no transaction record and never replaces a stuck transaction. Rebuild the 
 | 4 | The privacy scan refused a version folder | Review it (`SHOW=1` on a private machine shows the name); nothing of that day or later is published meanwhile |
 | 5 | Another run holds `OUT/lock` | Wait for it |
 | 6 | A last stage kept failing in a way that passes by itself, past its tries or the budget. One alert line is logged at once | Nothing is lost and nothing was sent twice. The unit starts it again like exit 1; or run it by hand (below) once the chain node or the Onyx node answers |
-| 7 | `onyx-publish` refused a last stage. One alert line is logged at once | Read its line (just above the `refused at try` line in the journal, and in `OUT/stage.err`), fix the cause (fund the gas key, a wrong book or chain id, a full node, "A stuck transaction" below), then run it by hand. The unit template does not start it again (`RestartPreventExitStatus` names 7); a unit installed before that line starts it again like exit 1, which only repeats the refusal and its alert line, and sends nothing |
+| 7 | `onyx-publish` refused a last stage. One alert line is logged at once | Read its line (just above the `refused at try` line in the journal, and in `OUT/stage.err`), fix the cause (fund the gas key, a wrong book or chain id, a full node, "A stuck transaction" below), then run it by hand. The unit template does not start it again (`RestartPreventExitStatus` names 7); a unit installed before that line starts it again like exit 1, which only repeats the refusal and its alert line, and sends nothing. The installed copy was such an old one until 2026-12-02 (THREATS EARLY-24): after any change to a unit template, compare it with the installed copy (`cmp deploy/systemd/user/onyx-early-record.service ~/.config/systemd/user/onyx-early-record.service`), install it again and run `systemctl --user daemon-reload` |
 | 8 | The run's time was up (`ONYX_EARLY_RUN_SECS`). One alert line is logged at once | Nothing is lost. The unit starts it again like after exit 1; the next start goes on from the stage that was cut |
 
 ### When the run stops

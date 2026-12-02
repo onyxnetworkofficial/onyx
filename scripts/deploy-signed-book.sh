@@ -141,6 +141,7 @@ if [ -n "$pin_only" ]; then
   # Resume a deploy whose pin step failed: pin the book a kept broadcast names (no transaction).
   [ -s "$pin_only" ] || { echo "--pin-only: no broadcast file $pin_only" >&2; exit 2; }
   unset key
+  python3 -I "$REPO/scripts/check-forge-artifacts.py" --clean >&2
   (cd "$work" && "$FOUNDRY_BIN/forge" build --root "$REPO/contracts" >"$work/build.log" 2>&1) \
     || { scrub <"$work/build.log" >&2; exit 1; }
   echo "pin only (nothing sent)"
@@ -150,6 +151,8 @@ if [ -n "$pin_only" ]; then
 fi
 
 # Build in the repo (cached), then run forge from a copy so the broadcast stays out of the repo.
+# A build folder of another compiler holds the old artifact the pin reads (THREATS DEP-8).
+python3 -I "$REPO/scripts/check-forge-artifacts.py" --clean >&2
 (cd "$work" && "$FOUNDRY_BIN/forge" build --root "$REPO/contracts" >"$work/build.log" 2>&1) \
   || { cat "$work/build.log" >&2; exit 1; }
 cp -a "$REPO/contracts" "$work/contracts"

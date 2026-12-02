@@ -483,7 +483,7 @@ broken=$(find "$B/fixtures-live" -xtype l | wc -l)
 for t in rust/bin/cargo rust/bin/rustc node/bin/node bin/pnpm foundry/bin/forge foundry/bin/anvil bin/wasm-bindgen bin/cargo-deny; do
   printf '%-22s %s\n' "$t" "$("$T/$t" --version 2>&1 | head -1)"  # pipefail-ok: an argument's substitution drops the status
 done
-echo "solc: $("$T/svm/0.8.30/solc-0.8.30" --version | tail -1)"
+for s in "$T"/svm/*/solc-*; do echo "solc: $("$s" --version | tail -1)"; done  # every copied compiler (foundry.toml picks one)
 echo "Onyx on the host: $(du -sc -B1G "$B" "$T" | awk 'END { print $1 }') GB; / free: $(df -BG --output=avail / | sed -n 2p)"
 SH
   exit 0

@@ -211,6 +211,8 @@ ONYX_DEPLOYER_KEY=$key "$driver" "${common[@]}" --broadcast /dev/null --plan
 [ -n "$plan" ] && exit 0
 
 echo "Deploying the contracts ($mode)..."
+# A build folder of another compiler holds old artifacts at the paths read below (THREATS DEP-8).
+python3 -I "$REPO/scripts/check-forge-artifacts.py" --clean >&2
 (cd "$work" && "$FOUNDRY_BIN/forge" build --root "$REPO/contracts" >"$work/build.log" 2>&1) \
   || { cat "$work/build.log" >&2; exit 1; }
 cp -a "$REPO/contracts" "$work/contracts"

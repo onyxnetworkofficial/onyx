@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 /// @notice Check a drand quicknet round inside a contract (ADR-0068, ROADMAP H2): the value of
 /// round R is one BLS signature that nobody, the chain's sequencer included, knows or chooses

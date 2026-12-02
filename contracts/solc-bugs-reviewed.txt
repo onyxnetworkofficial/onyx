@@ -1,0 +1,7 @@
+# The compiler's known bugs, each reviewed for this build (scripts/check-solc-bugs.py, run by
+# scripts/check-deps.sh; THREATS DEP-1). solc's own list names the bugs of each release
+# (https://github.com/ethereum/solidity/blob/develop/docs/bugs_by_version.json). Every bug it
+# names for the version pinned in contracts/foundry.toml needs one line here:
+#   <solc version> <bug name> <THREATS row> <why it does not touch this build>
+# The build: via-IR, ABI coder v2 (the default), optimizer on, evm cancun.
+0.8.39 ABIDecodeStaticArrayMemoryAliasing DEP-1 ABI coder v1 on the legacy code generator only (conditions ABIEncoderV2 false, viaIR false); this build is via-IR with ABI coder v2

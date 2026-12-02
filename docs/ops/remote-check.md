@@ -95,7 +95,7 @@ config outside them changes; tools are this machine's own copies (no downloads).
 |---|---|---|
 | `~/onyx-tools/rust` | Rust 1.98.0 with the wasm32 target, clippy, rustfmt | 697 MB |
 | `~/onyx-tools/node`, `pnpm`, `bin/pnpm` | Node 22.23.2, pnpm 10.34.5 (the dev box's copy) | 230 MB |
-| `~/onyx-tools/foundry/bin`, `svm` | forge, anvil, cast, chisel 1.8.5; solc 0.8.30 | about 300 MB |
+| `~/onyx-tools/foundry/bin`, `svm` | forge, anvil, cast, chisel 1.8.5; every solc in the dev box's `svm` folder (`contracts/foundry.toml` picks one: 0.8.39 since 2026-12-02) | about 300 MB |
 | `~/onyx-tools/bin` | wasm-bindgen 0.2.129, cargo-deny 0.20.2 (the dev box's builds run there) | about 60 MB |
 | `~/onyx-tools/cargo-home` | crates fetched by `cargo fetch --locked` | filled on first run |
 | `~/onyx-build/fixtures-live` | Bitcoin block hex and block JSON only (checked by `--setup`) | 8.9 GB |
