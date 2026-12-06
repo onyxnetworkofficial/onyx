@@ -223,13 +223,31 @@ pub enum Abi {
     FuturesV1,
     /// `OnyxParametric`: not read (money, not data work).
     ParametricV1,
+    /// The settlement of the 2026-12-02 set: the same six counted events and
+    /// the same role getter as `settlement-v1`. Its rounds number from 1
+    /// again, so the join keeps its shards by contract address.
+    SettlementV2,
+    /// The disputes contract of the 2026-12-02 set: the same three counted
+    /// events as `disputes-v1`. They name the shards of the `settlement-v2`
+    /// contract of the same list.
+    DisputesV2,
+    /// The registry of the 2026-12-02 set: roles only, as `registry-v1`.
+    RegistryV2,
+    /// `OnyxRevenueV3` (the 2026-12-02 set): roles only, the same getters as
+    /// `revenue-v1`.
+    RevenueV3,
+    /// `OnyxBeaconStore`: not read. It has no owner and no role; anyone
+    /// delivers a drand round, which is not counted work in rules 1.
+    BeaconStoreV1,
+    /// `OnyxRound`, a linked library: no state, no events, no roles.
+    RoundLibraryV1,
 }
 
 impl Abi {
     /// The events rules 1 reads from this ABI.
     pub fn events(self) -> &'static [&'static str] {
         match self {
-            Abi::SettlementV1 => &[
+            Abi::SettlementV1 | Abi::SettlementV2 => &[
                 sig::COMMITTED,
                 sig::REVEALED,
                 sig::VERDICT_REVEALED,
@@ -237,7 +255,9 @@ impl Abi {
                 sig::SHARD_VOIDED,
                 sig::ROUND_VOIDED,
             ],
-            Abi::DisputesV1 => &[sig::RELEASED, sig::CASE_OPENED, sig::CASE_CLOSED],
+            Abi::DisputesV1 | Abi::DisputesV2 => {
+                &[sig::RELEASED, sig::CASE_OPENED, sig::CASE_CLOSED]
+            }
             Abi::SignedBookV1 => &[
                 sig::KEY_REGISTERED,
                 sig::REPORT_RECORDED,
@@ -258,7 +278,11 @@ impl Abi {
             // TODO S26 slice 2: `l2_agreed` reads `ObservationRecorded` here
             // and checks each row against the round transcript.
             Abi::RegistryV1
+            | Abi::RegistryV2
             | Abi::RevenueV1
+            | Abi::RevenueV3
+            | Abi::BeaconStoreV1
+            | Abi::RoundLibraryV1
             | Abi::TestTokenV1
             | Abi::ReobserveV1
             | Abi::PanelOracleV1
@@ -266,6 +290,15 @@ impl Abi {
             | Abi::FuturesV1
             | Abi::ParametricV1 => &[],
         }
+    }
+
+    /// The settlement ABI whose shard ids this settlement or disputes ABI
+    /// names (`None` for every other ABI).
+    pub fn settlement(self) -> Option<Abi> {
+        L1_PAIRS
+            .iter()
+            .find(|(s, d)| self == *s || self == *d)
+            .map(|(s, _)| *s)
     }
 
     /// Whether rules 1 reads events of this ABI (its contract needs a
@@ -280,18 +313,32 @@ impl Abi {
     /// item 7.1), read at a day's last block.
     pub fn roles(self) -> &'static [&'static str] {
         match self {
-            Abi::SettlementV1 => &["coordinator()"],
-            Abi::RegistryV1 => &["owner()", "receiptSigner()"],
+            Abi::SettlementV1 | Abi::SettlementV2 => &["coordinator()"],
+            Abi::RegistryV1 | Abi::RegistryV2 => &["owner()", "receiptSigner()"],
             Abi::SignedBookV1 => &["reviewer()"],
             Abi::StorageV3 | Abi::StorageV4 => &["treasury()"],
             Abi::StakesV1 | Abi::CorrectionsV1 | Abi::PanelOracleV1 => &["owner()", "treasury()"],
             Abi::ReobserveV1 => &["owner()"],
             Abi::TestTokenV1 => &["minter()"],
-            Abi::RevenueV1 => &["owner()", "reporter()", "treasury()"],
-            Abi::DisputesV1 | Abi::ObservedFactsV1 | Abi::FuturesV1 | Abi::ParametricV1 => &[],
+            Abi::RevenueV1 | Abi::RevenueV3 => &["owner()", "reporter()", "treasury()"],
+            Abi::DisputesV1
+            | Abi::DisputesV2
+            | Abi::BeaconStoreV1
+            | Abi::RoundLibraryV1
+            | Abi::ObservedFactsV1
+            | Abi::FuturesV1
+            | Abi::ParametricV1 => &[],
         }
     }
 }
+
+/// Each settlement ABI and the disputes ABI of its pair. A list counts both
+/// or neither, and a disputes log names the shards of the settlement of its
+/// pair in the same list.
+pub const L1_PAIRS: [(Abi, Abi); 2] = [
+    (Abi::SettlementV1, Abi::DisputesV1),
+    (Abi::SettlementV2, Abi::DisputesV2),
+];
 
 // ------------------------------------------------------------------ contracts.json
 
@@ -518,10 +565,12 @@ impl Contracts {
                 return Err(what("deploy_tx must be 0x and 64 lowercase hex digits"));
             }
         }
-        if counted.contains(&Abi::SettlementV1) != counted.contains(&Abi::DisputesV1) {
-            return Err(contracts_err(
-                "a settlement and its disputes contract come together",
-            ));
+        for (s, d) in L1_PAIRS {
+            if counted.contains(&s) != counted.contains(&d) {
+                return Err(contracts_err(
+                    "a settlement and its disputes contract come together",
+                ));
+            }
         }
         for c in file.contracts.iter() {
             let Some(by) = &c.bound_by else { continue };
@@ -1472,6 +1521,33 @@ pub struct State {
     /// `address:deal` (each contract numbers its deals from 0).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     payers_at: BTreeMap<String, String>,
+    /// Shards of every settlement but the `settlement-v1` one, by
+    /// `address:round:shard` with the settlement's address (each settlement
+    /// numbers its rounds from 1, and a shard id can come again). Left out
+    /// of the JSON while empty, like `operators_at`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shards_at: BTreeMap<String, L1Shard>,
+    /// Open dispute cases of the disputes contracts of those settlements:
+    /// `address:case` -> `address:round:shard`, with the settlement's address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cases_at: BTreeMap<String, String>,
+}
+
+/// Where the join keeps the shards and cases of one settlement and its
+/// disputes contract: the `settlement-v1` pair in `shards` and `cases` by
+/// `round:shard` and case id, as before a second pair was counted; every
+/// other pair in `shards_at` and `cases_at`, under its settlement's address.
+#[derive(Clone, Copy)]
+struct L1Space<'a>(Option<&'a str>);
+
+impl L1Space<'_> {
+    /// The key of a shard (`round:shard`) or a case id in this space.
+    fn key(self, id: &str) -> String {
+        match self.0 {
+            None => id.to_string(),
+            Some(a) => format!("{a}:{id}"),
+        }
+    }
 }
 
 /// Facts the join takes from view calls, not from logs (slice 2 reads them
@@ -1635,12 +1711,58 @@ fn amount_text(v: u128) -> String {
 }
 
 /// One join step's context that lives within a batch only (the `Slashed`
-/// log a `MissReward` of the same transaction names).
+/// log a `MissReward` of the same transaction names, and the list's
+/// settlements).
 #[derive(Default)]
 struct Batch {
     /// (contract, tx, node) -> (subject, deal) of the last `Slashed` with
     /// cause MISSED.
     slashes: BTreeMap<(String, String, String), (String, u64)>,
+    /// The address of the list's settlement for each settlement ABI but
+    /// `settlement-v1`: the space of its shards and of its disputes
+    /// contract's cases.
+    settlements: BTreeMap<Abi, String>,
+}
+
+impl Batch {
+    /// The batch context of list `c`.
+    fn of(c: &Contracts) -> Batch {
+        Batch {
+            slashes: BTreeMap::new(),
+            settlements: L1_PAIRS
+                .iter()
+                .filter(|(s, _)| *s != Abi::SettlementV1)
+                .filter_map(|(s, _)| c.of(*s).map(|e| (*s, e.address.clone())))
+                .collect(),
+        }
+    }
+
+    /// The address of the settlement whose shards a log of `e` names:
+    /// `None` for the `settlement-v1` pair and for every other ABI.
+    fn space_of(&self, e: &ContractEntry) -> Result<Option<String>, EarlyError> {
+        match e.abi.settlement() {
+            None | Some(Abi::SettlementV1) => Ok(None),
+            Some(s) => self.settlements.get(&s).cloned().map(Some).ok_or_else(|| {
+                log_err(format!(
+                    "{} ({}): its settlement is not in the list",
+                    e.name, e.address
+                ))
+            }),
+        }
+    }
+}
+
+/// The shards of `m` whose key starts with `prefix` and that have no
+/// `Finalized` yet: (round, shard, key).
+fn unfinalized(m: &BTreeMap<String, L1Shard>, prefix: &str) -> Vec<(u64, Hash32, String)> {
+    m.iter()
+        .filter(|(_, s)| s.finalized.is_none())
+        .filter_map(|(k, _)| {
+            let (r, h) = k.strip_prefix(prefix)?.split_once(':')?;
+            let b: [u8; 32] = hex::decode(h.strip_prefix("0x")?).ok()?.try_into().ok()?;
+            Some((r.parse().ok()?, Hash32(b), k.clone()))
+        })
+        .collect()
 }
 
 impl State {
@@ -1674,22 +1796,25 @@ impl State {
     /// `round:shard`). A shard that ends Empty emits no event, so the reader
     /// asks the settlement's `shardState` for these (EARLY-15).
     pub fn unfinalized_shards(&self) -> Vec<(u64, Hash32, String)> {
-        self.shards
-            .iter()
-            .filter(|(_, s)| s.finalized.is_none())
-            .filter_map(|(rs, _)| {
-                let (r, h) = rs.split_once(':')?;
-                let b: [u8; 32] = hex::decode(h.strip_prefix("0x")?).ok()?.try_into().ok()?;
-                Some((r.parse().ok()?, Hash32(b), rs.clone()))
-            })
-            .collect()
+        unfinalized(&self.shards, "")
+    }
+
+    /// [`Self::unfinalized_shards`] of the settlement at `settlement`, a
+    /// contract other than the `settlement-v1` one (its shards are kept by
+    /// address): (round, shard, key for [`Self::drop_shard`]).
+    pub fn unfinalized_shards_at(&self, settlement: &str) -> Vec<(u64, Hash32, String)> {
+        unfinalized(&self.shards_at, &format!("{settlement}:"))
     }
 
     /// Drop a shard the settlement says has ended without a root (Empty,
-    /// Voided, NoValidRoot, Unresolved): it can never give a row.
+    /// Voided, NoValidRoot, Unresolved): it can never give a row. `rs` is a
+    /// key [`Self::unfinalized_shards`] or [`Self::unfinalized_shards_at`]
+    /// gave.
     pub fn drop_shard(&mut self, rs: &str) {
-        if self.shards.get(rs).is_some_and(|s| s.finalized.is_none()) {
-            self.shards.remove(rs);
+        for m in [&mut self.shards, &mut self.shards_at] {
+            if m.get(rs).is_some_and(|s| s.finalized.is_none()) {
+                m.remove(rs);
+            }
         }
     }
 
@@ -1791,7 +1916,7 @@ impl State {
         let mut next = self.clone();
         next.contracts = h32_text(&c.hash);
         let mut rows = Vec::new();
-        let mut batch = Batch::default();
+        let mut batch = Batch::of(c);
         for l in &logs {
             let e = c
                 .get(&l.address)
@@ -1803,6 +1928,20 @@ impl State {
         next.next_block = to + 1;
         *self = next;
         Ok(rows)
+    }
+
+    /// The shards and the open cases of the space `sp`.
+    fn l1_maps(
+        &mut self,
+        sp: L1Space<'_>,
+    ) -> (
+        &mut BTreeMap<String, L1Shard>,
+        &mut BTreeMap<String, String>,
+    ) {
+        match sp.0 {
+            None => (&mut self.shards, &mut self.cases),
+            Some(_) => (&mut self.shards_at, &mut self.cases_at),
+        }
     }
 
     /// The operator of `node` on the storage contract `e`.
@@ -1909,13 +2048,18 @@ impl State {
             check: CHECK_CHAIN,
             revokes: None,
         };
+        // The settlement whose shards a settlement or disputes log names.
+        let space = batch.space_of(e)?;
+        let sp = L1Space(space.as_deref());
         match ev {
             Ev::Committed { rs, miner } => {
-                self.shards.entry(rs).or_default().commits.push(miner);
+                let (shards, _) = self.l1_maps(sp);
+                shards.entry(sp.key(&rs)).or_default().commits.push(miner);
             }
             Ev::Revealed { rs, miner, root } => {
-                self.shards
-                    .entry(rs)
+                let (shards, _) = self.l1_maps(sp);
+                shards
+                    .entry(sp.key(&rs))
                     .or_default()
                     .reveals
                     .push(Reveal { miner, root, at });
@@ -1926,54 +2070,62 @@ impl State {
                 kind,
             } => {
                 if kind == AGREE {
-                    self.shards
-                        .entry(rs)
+                    let (shards, _) = self.l1_maps(sp);
+                    shards
+                        .entry(sp.key(&rs))
                         .or_default()
                         .agrees
                         .push(Agree { validator, at });
                 }
             }
             Ev::Finalized { rs, root } => {
-                if self.cases.values().any(|c| c == &rs) {
+                let k = sp.key(&rs);
+                let (shards, cases) = self.l1_maps(sp);
+                if cases.values().any(|c| c == &k) {
                     // The end of a case (`dEnd`, OnyxSettlementExt.sol:341):
                     // upheld (same root) or overturned (another root), the
                     // shard is never released, so it gives no row.
                     return Ok(());
                 }
-                let s = self.shards.entry(rs.clone()).or_default();
+                let s = shards.entry(k.clone()).or_default();
                 if s.finalized.is_some() {
                     // A second Finalized without its CaseOpened log: only a
                     // case's end emits one, so the shard is cased. No row.
-                    self.shards.remove(&rs);
+                    shards.remove(&k);
                     return Ok(());
                 }
                 s.finalized = Some(root);
             }
             Ev::ShardVoided { rs } => {
-                self.shards.remove(&rs);
+                let (shards, _) = self.l1_maps(sp);
+                shards.remove(&sp.key(&rs));
             }
             Ev::RoundVoided { round } => {
-                let p = format!("{round}:");
-                self.shards.retain(|k, _| !k.starts_with(&p));
+                let p = sp.key(&format!("{round}:"));
+                let (shards, _) = self.l1_maps(sp);
+                shards.retain(|k, _| !k.starts_with(&p));
             }
             Ev::CaseOpened { case, rs } => {
                 // A challenge of a Finalized shard or a rerun of a Pending
                 // one (OnyxDisputes._open): either way `release` can never
                 // run, so its work leaves the cache.
-                self.shards.remove(&rs);
-                if self.cases.insert(case.clone(), rs).is_some() {
+                let (shards, cases) = self.l1_maps(sp);
+                shards.remove(&sp.key(&rs));
+                if cases.insert(sp.key(&case), sp.key(&rs)).is_some() {
                     return Err(join_err(format!("case {case} opened twice")));
                 }
             }
             Ev::CaseClosed { case } => {
-                if self.cases.remove(&case).is_none() {
+                let (_, cases) = self.l1_maps(sp);
+                if cases.remove(&sp.key(&case)).is_none() {
                     return Err(join_err(format!(
                         "case {case} closed without its CaseOpened log"
                     )));
                 }
             }
             Ev::Released { rs } => {
-                let s = self.shards.remove(&rs).unwrap_or_default();
+                let (shards, _) = self.l1_maps(sp);
+                let s = shards.remove(&sp.key(&rs)).unwrap_or_default();
                 let root = s.finalized.clone().ok_or_else(|| {
                     join_err(format!("Released for {rs} without its Finalized log"))
                 })?;

@@ -38,6 +38,9 @@ python3 -I scripts/check-solc-bugs.py --self-test || fail=1
 # An EXIT trap must not turn a script's exit status into 1 under set -e (THREATS OPS-TRAP-1).
 python3 -I scripts/check-exit-traps.py --self-test || fail=1
 python3 -I scripts/check-exit-traps.py || fail=1
+# THREATS OPS-REDEPLOY-1: the site, the connector, the quickstart and the data page ask the hosted
+# node for rounds of the live registry only (the self-test needs the repository to pass first).
+if python3 -I scripts/check-live-registry.py; then python3 -I scripts/check-live-registry.py --self-test || fail=1; else fail=1; fi
 # Every file the server's release build reads at compile time (include_str! and the like) is in
 # the Docker build context's allowlist, .dockerignore (THREATS DOCKER-CTX-1; no Docker needed).
 python3 -I scripts/check-docker-context.py || fail=1

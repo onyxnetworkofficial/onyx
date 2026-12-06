@@ -75,7 +75,7 @@ Paris." Never report a `similar` dataset as the data asked for.
 
 A value that observers read from a public source (earthquakes, temperatures, Treasury numbers) is
 asked for by its `subject`: the source's series name, a colon and the day, for example
-`usgs.earthquakes.m5_world:2026-07-19`. Only days a round settled are served. So each such match
+`usgs.earthquakes.m5_world:2026-08-24`. Only days a round settled are served. So each such match
 has `example`: a call that works, as the tool call (`onyx_get_observation` with its `metric` and
 `subject`) and as the HTTP request. The subject is asked of the node at answer time: asked
 without a subject (`GET /v1/observations/{metric}`), the node answers 400 and names the newest
@@ -169,8 +169,8 @@ building the checker once):
 
 ```sh
 git clone https://github.com/onyxnetworkofficial/onyx && cd onyx
-scripts/quickstart.sh                                  # usgs.earthquakes.m5_world:2026-07-19
-scripts/quickstart.sh usgs.earthquakes.m5_world:2026-07-19
+scripts/quickstart.sh                                  # usgs.earthquakes.m5_world:2026-08-24
+scripts/quickstart.sh usgs.earthquakes.m5_world:2026-08-24
 ```
 
 It asks the hosted API for one free value (the count of M5+ earthquakes worldwide that day),

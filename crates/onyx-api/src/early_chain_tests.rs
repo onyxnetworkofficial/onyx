@@ -7,10 +7,11 @@
 
 use super::*;
 use crate::early::tests::{
-    activated, answered, bet, committed, deal, decided, full_day, key_event, key_registered,
-    list_2_json, list_2_json_of, opened, report, resolved, submitted_on, test_contracts_json, v4,
-    BETTOR_NO, BOOK, DAY, FROM, MINER_A, OPENER, PAYER, REVIEWER, SETTLE, SIGNER, STORAGE,
-    STORAGE4, SUBMITTER, T0,
+    activated, answered, bet, committed, deal, decided, finalized, full_day, key_event,
+    key_registered, list_2_json, list_2_json_of, opened, pair_2_json, pair_2_json_of, released,
+    report, resolved, revealed, submitted_on, test_contracts_json, v2, v4, BETTOR_NO, BOOK, DAY,
+    DISPUTES2, FROM, MINER_A, OPENER, PAYER, REVIEWER, SETTLE, SETTLE2, SIGNER, STORAGE, STORAGE4,
+    SUBMITTER, T0,
 };
 use crate::early::{addr_text, parse_day, sig};
 use crate::x402::BoxFuture;
@@ -66,7 +67,8 @@ struct Fake {
     /// (to, selector) -> role answer; others get an address of their own.
     roles: Mutex<BTreeMap<(String, String), [u8; 20]>>,
     observed: Mutex<BTreeMap<String, u64>>,
-    status: Mutex<BTreeMap<(u64, String), u8>>,
+    /// (settlement, round, shard) -> `shardState` status; others are Open.
+    status: Mutex<BTreeMap<(String, u64, String), u8>>,
 }
 
 impl Fake {
@@ -266,7 +268,7 @@ impl Fake {
                         .status
                         .lock()
                         .map_err(|_| "lock")?
-                        .get(&(round, shard))
+                        .get(&(to.clone(), round, shard))
                         .copied()
                         .unwrap_or(1);
                     return Ok(word(
@@ -720,7 +722,10 @@ async fn an_empty_shard_leaves_the_cache_at_its_status() {
         ],
     );
     // x ended Empty (no reveal, no event); y is still open.
-    f.status.lock().expect("lock").insert((7, hx32(&x)), 4);
+    f.status
+        .lock()
+        .expect("lock")
+        .insert((addr_text(&SETTLE), 7, hx32(&x)), 4);
     build(&quick(&f), &o).await.expect("day");
     let left: Vec<String> = tool_of(&o)
         .record
@@ -1311,10 +1316,18 @@ fn install_list_2(o: &BuildOpts, from_day: u32, v4_from: u64) {
 /// keccak256 (`0x`) of each file of two built days and of the join's state
 /// after each (`newer`: with a newer list installed that starts later).
 async fn two_built_days(newer: bool) -> Vec<String> {
+    two_built_days_with(&|o| {
+        if newer {
+            install_list_2(o, DAY + 2, FROM + PER_DAY + 100);
+        }
+    })
+    .await
+}
+
+/// [`two_built_days`] with the lists `install` puts in the folder.
+async fn two_built_days_with(install: &dyn Fn(&BuildOpts)) -> Vec<String> {
     let (root, o) = world();
-    if newer {
-        install_list_2(&o, DAY + 2, FROM + PER_DAY + 100);
-    }
+    install(&o);
     let f = Fake::new(FROM + 2 * PER_DAY, two_days());
     let mut got = Vec::new();
     let mut prev: Option<PathBuf> = None;
@@ -1541,4 +1554,238 @@ async fn a_newer_list_must_start_after_the_last_built_day() {
     );
     assert_eq!(read(&o1.state.join("state.json")), state);
     let _ = std::fs::remove_dir_all(root);
+}
+
+// ------------------------------------------------------------------ a second settlement pair (list 3)
+
+/// Days built before list 3 keep every byte: with list 2 and list 3 in the
+/// folder, both starting after them.
+#[tokio::test]
+async fn days_built_before_list_3_keep_their_bytes() {
+    let got = two_built_days_with(&|o| {
+        let dir = o.contracts.parent().expect("dir");
+        let two = list_2_json(DAY + 2, FROM + PER_DAY + 100);
+        std::fs::write(dir.join("contracts-1.json"), test_contracts_json(FROM)).expect("list 1");
+        std::fs::write(dir.join("contracts-2.json"), &two).expect("list 2");
+        std::fs::write(
+            &o.contracts,
+            pair_2_json_of(&two, "contracts-2.json", DAY + 3, FROM + PER_DAY + 200),
+        )
+        .expect("list 3");
+        let c = Contracts::load(&o.contracts).expect("list 3");
+        assert_eq!(c.on(DAY + 1).hash, c.first().hash);
+    })
+    .await;
+    assert_eq!(got, BEFORE);
+}
+
+/// Three days: the second pair is deployed on day 2, releases a shard that
+/// day and another on day 3; a shard of it ends Empty, while the first
+/// settlement's shard of the same round and id is still open.
+fn three_days_pair(v2_from: u64) -> Vec<ChainLog> {
+    let (s1, s2, se, root) = (
+        Hash32([0x55; 32]),
+        Hash32([0x56; 32]),
+        Hash32([0x57; 32]),
+        Hash32([0x52; 32]),
+    );
+    let b3 = FROM + 2 * PER_DAY;
+    let mut v = two_days();
+    v.extend([
+        v2(committed(v2_from, 0, 1, s1, MINER_A)),
+        v2(revealed(v2_from + 1, 0, 1, s1, MINER_A, root)),
+        v2(finalized(v2_from + 2, 0, 1, s1, root)),
+        v2(released(v2_from + 3, 0, 1, s1)),
+        v2(committed(v2_from + 4, 0, 1, s2, MINER_A)),
+        v2(committed(v2_from + 4, 1, 1, se, MINER_A)),
+        committed(b3 + 1, 0, 1, se, MINER_A),
+        v2(revealed(b3 + 2, 0, 1, s2, MINER_A, root)),
+        v2(finalized(b3 + 3, 0, 1, s2, root)),
+        v2(released(b3 + 4, 0, 1, s2)),
+    ]);
+    v
+}
+
+/// Put the second pair's list in `o`'s folder over the test list 1.
+fn install_pair_list(o: &BuildOpts, from_day: u32, v2_from: u64) {
+    let dir = o.contracts.parent().expect("dir");
+    std::fs::write(dir.join("contracts-1.json"), test_contracts_json(FROM)).expect("list 1");
+    std::fs::write(&o.contracts, pair_2_json(from_day, v2_from)).expect("pair list");
+}
+
+/// The roll-out of list 3 on a fake chain: days 1 and 2 are built with the
+/// list before it, then the newer list comes with a `from_day` of day 3.
+/// Day 3's version holds the second pair's rows from its deploy block on;
+/// its Empty shard is asked of its own settlement; every day verifies; a
+/// state that had the newer list from the start writes the same folders.
+#[tokio::test]
+async fn a_newer_list_counts_the_second_settlement_pair_from_its_deploy_block() {
+    let v2_from = FROM + PER_DAY + 100;
+    let (s2, d2) = (addr_text(&SETTLE2), addr_text(&DISPUTES2));
+    let se = hx32(&Hash32([0x57; 32]));
+    let f = Fake::new(FROM + 3 * PER_DAY, three_days_pair(v2_from));
+    for a in [&s2, &d2] {
+        f.late.lock().expect("lock").insert(a.clone(), v2_from);
+    }
+    f.status
+        .lock()
+        .expect("lock")
+        .insert((s2.clone(), 1, se.clone()), 4);
+    let (root, o1) = world();
+    let o2 = BuildOpts {
+        prev: Some(o1.out.clone()),
+        ..out(&o1, "v2")
+    };
+    let o3 = BuildOpts {
+        prev: Some(o2.out.clone()),
+        ..out(&o1, "v3")
+    };
+    build(&quick(&f), &o1).await.expect("day 1");
+    build(&quick(&f), &o2).await.expect("day 2");
+    assert!(!read(&o2.out.join("data.csv")).contains(&d2));
+
+    install_pair_list(&o1, DAY + 2, v2_from);
+    let list = Contracts::load(&o1.contracts).expect("pair list");
+    assert!(matches!(
+        build(&quick(&f), &o3).await.expect("day 3"),
+        Built::Day { day, .. } if day == DAY + 2
+    ));
+    let csv = read(&o3.out.join("data.csv"));
+    let roots: Vec<&str> = csv.lines().filter(|l| l.contains(",l1_root,")).collect();
+    // The late root of day 2, then day 3's root, both of the second pair.
+    assert_eq!(roots.len(), 2, "{csv}");
+    assert!(roots
+        .iter()
+        .all(|l| l.contains(&d2) && l.contains(",2026-11-16,")));
+    assert!(roots[0].contains(&format!(",{},0,", v2_from + 3)));
+    assert!(roots[1].contains(&format!(",{},0,", FROM + 2 * PER_DAY + 4)));
+    let day: Value = serde_json::from_str(&read(&o3.out.join("day.json"))).expect("day.json");
+    assert_eq!(day["contracts_hash"], json!(hx32(&list.hash)));
+    let tool = tool_of(&o1);
+    assert_eq!(tool.record.contracts, hx32(&list.hash));
+    let deploy = tool.deploy_blocks.as_ref().expect("checked");
+    assert_eq!(deploy.get("OnyxSettlement (v2)"), Some(&v2_from));
+    assert_eq!(deploy.get("OnyxDisputes (v2)"), Some(&v2_from));
+    // The Empty shard left the second settlement's cache; the first
+    // settlement's shard of the same round and id is still open.
+    assert!(tool.record.unfinalized_shards_at(&s2).is_empty());
+    let open: Vec<String> = tool
+        .record
+        .unfinalized_shards()
+        .into_iter()
+        .map(|(_, _, rs)| rs)
+        .collect();
+    assert_eq!(open, [format!("1:{se}")]);
+
+    for o in [&o1, &o2, &o3] {
+        verify(&quick(&f), &o.contracts, &o.exclusions, &o.out, None)
+            .await
+            .expect("from the deploy blocks");
+    }
+    let before = o1.state.join("before").join("2026-11-16.json");
+    verify(
+        &quick(&f),
+        &o3.contracts,
+        &o3.exclusions,
+        &o3.out,
+        Some(&before),
+    )
+    .await
+    .expect("from the state before");
+
+    // The newer list installed from the start: the same folders.
+    let (root2, p1) = world();
+    install_pair_list(&p1, DAY + 2, v2_from);
+    let p2 = BuildOpts {
+        prev: Some(p1.out.clone()),
+        ..out(&p1, "v2")
+    };
+    let p3 = BuildOpts {
+        prev: Some(p2.out.clone()),
+        ..out(&p1, "v3")
+    };
+    for (p, o) in [(&p1, &o1), (&p2, &o2), (&p3, &o3)] {
+        build(&quick(&f), p).await.expect("day");
+        assert_eq!(folder(p), folder(o));
+    }
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(root2);
+}
+
+/// keccak256 (`0x`) of each file of the three days of
+/// [`a_newer_list_counts_the_new_contract_from_its_deploy_block`] (list 2,
+/// with `OnyxStorage` v4, from day 3) and of the join's state after each.
+/// `install` puts the lists in the folder before the first day.
+async fn three_built_days_list_2(install: &dyn Fn(&BuildOpts, u64)) -> Vec<String> {
+    let v4_from = FROM + PER_DAY + 100;
+    let f = Fake::new(FROM + 3 * PER_DAY, three_days(v4_from));
+    f.late
+        .lock()
+        .expect("lock")
+        .insert(addr_text(&STORAGE4), v4_from);
+    let (root, o) = world();
+    install(&o, v4_from);
+    let mut got = Vec::new();
+    let mut prev: Option<PathBuf> = None;
+    for name in ["v1", "v2", "v3"] {
+        let o = BuildOpts {
+            prev: prev.clone(),
+            ..out(&o, name)
+        };
+        assert!(matches!(
+            build(&quick(&f), &o).await.expect("day"),
+            Built::Day { .. }
+        ));
+        for file in ["data.csv", "day.json", "exclusions/data.csv"] {
+            got.push(match std::fs::read(o.out.join(file)) {
+                Ok(b) => hash_bytes(&b),
+                Err(_) => "none".to_string(),
+            });
+        }
+        got.push(state_hash(&tool_of(&o).record));
+        prev = Some(o.out.clone());
+    }
+    let _ = std::fs::remove_dir_all(root);
+    got
+}
+
+/// The hashes [`three_built_days_list_2`] gave before list 3 existed
+/// (recorded 2026-12-02 with the code of commit 4e0642cd): for each of the
+/// three days `data.csv`, `day.json`, `exclusions/data.csv` and the join's
+/// state. Day 3 is the first day of list 2: it holds the late rows of the
+/// second storage contract.
+const BEFORE_LIST_3: [&str; 12] = [
+    "0xf4c8a92a3021b81953c644943824a90e15aaef0ed884157b0318ba0c558db7c2",
+    "0x09165ffbe2f67048448f9fe121f5c42b8b5d7012459e22d60015c25c69b9588d",
+    "0x46646bb542c6add5adb7277f35db8026c684e2770d39deb14494e6b72a7d1343",
+    "0x4c4b5a3d4c734b3a32fa8b8430550eaf8b9800087b341a07767bb2548e9e9ee5",
+    "0xc7fb952832f17a43d694732c18d308888aee6fbb60c4aac403d49e4f4c135b72",
+    "0x5b8fec6362f37d95bc4efc2a1fd89ddcd82ac999df46efa9ee04c14dc2d61189",
+    "none",
+    "0xdd458eff9fa41a09d5552c84f36d9644fe4fd20c00ee28aa5746e2cd5524fa66",
+    "0x7018915475d9d2e27c1db3cffab5f20f4dafd4a0fd9e9217385d793087c54530",
+    "0x3cd6d754aa6333094be29bef3bb4ce595ed91ea639033e3a488fd7062baf6e42",
+    "0xc080118d462eb9c2bcd76865dcb45f32dc83002352177e2ebb95f46518ede705",
+    "0xb65a81a0a7fd22263229ced9f520a27344ca6b278f2ce18e5841e68788e5f7b7",
+];
+
+/// Days built with list 2 keep every byte: with list 2 alone, and with list
+/// 3 (the second settlement pair) in the folder from a later day.
+#[tokio::test]
+async fn days_built_with_list_2_keep_their_bytes() {
+    let alone = three_built_days_list_2(&|o, v4_from| install_list_2(o, DAY + 2, v4_from)).await;
+    assert_eq!(alone, BEFORE_LIST_3);
+    let with_3 = three_built_days_list_2(&|o, v4_from| {
+        install_list_2(o, DAY + 2, v4_from);
+        let dir = o.contracts.parent().expect("dir");
+        let two = read(&o.contracts);
+        std::fs::write(dir.join("contracts-2.json"), &two).expect("list 2");
+        std::fs::write(
+            &o.contracts,
+            pair_2_json_of(&two, "contracts-2.json", DAY + 3, FROM + 2 * PER_DAY + 10),
+        )
+        .expect("list 3");
+    })
+    .await;
+    assert_eq!(with_3, BEFORE_LIST_3);
 }

@@ -58,11 +58,11 @@ test('the shipped OpenAPI file and catalog are current copies (sync.mjs)', async
 });
 
 test('find: a question finds the dataset, with its level, date and how to read it', () => {
-	const r = findDataset('earthquakes per day', catalog, { 'usgs.earthquakes.m5_count': { asOf: '2026-07-19', what: 'day counted' } });
+	const r = findDataset('earthquakes per day', catalog, { 'usgs.earthquakes.m5_count': { asOf: '2026-08-24', what: 'day counted' } });
 	assert.equal(r.found, true);
 	assert.equal(r.matches[0].id, 'usgs.earthquakes.m5_count');
 	assert.equal(r.matches[0].level, 2);
-	assert.equal(r.matches[0].dataAsOf, '2026-07-19 (day counted)');
+	assert.equal(r.matches[0].dataAsOf, '2026-08-24 (day counted)');
 	assert.match(r.matches[0].access, /Free to read/);
 	const t = findDataset('Denver temperature', catalog);
 	assert.equal(t.matches[0].id, 'noaa.ghcnd.usw00003017.tmax');

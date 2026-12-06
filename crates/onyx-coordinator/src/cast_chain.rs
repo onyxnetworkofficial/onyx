@@ -15,6 +15,49 @@ use onyx_core::Hash32;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// `cast` subcommands that only read the node: [`CastChain::run`] tries one
+/// of them once more after a network error (THREATS L2-NET-1: on 2026-12-02 an
+/// observer's first `cast chain-id` hit a connect timeout on the public node
+/// and the observer sat out a live level-2 round). Never `send` or `rpc` (an
+/// `rpc` can send a raw transaction): a retried send could land twice.
+const READ_ONLY_CAST: &[&str] = &[
+    "chain-id",
+    "block-number",
+    "block",
+    "call",
+    "code",
+    "codehash",
+    "logs",
+    "balance",
+    "nonce",
+    "receipt",
+    "tx",
+    "storage",
+    "age",
+];
+/// Tries of a read-only `cast` call, and the pause between them.
+const READ_TRIES: u32 = 2;
+const READ_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A failure worth one more try: the node was not reached or was busy, not a
+/// wrong answer or a revert.
+fn transient_network_error(err: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "connection timed out",
+        "connection refused",
+        "connection reset",
+        "error sending request",
+        "operation timed out",
+        "too many requests",
+        " 429",
+        " 502",
+        " 503",
+        " 504",
+    ];
+    let e = err.to_ascii_lowercase();
+    MARKS.iter().any(|m| e.contains(m))
+}
+
 /// An `OnyxRegistry` on an anvil, driven through `cast`.
 #[derive(Clone, Debug)]
 pub struct CastChain {
@@ -175,23 +218,35 @@ fn first_u64(s: &str) -> Result<u64, String> {
 impl CastChain {
     /// Run `cast` with `args` against the node.
     pub fn run(&self, args: &[String]) -> Result<String, String> {
-        let mut cmd = Command::new(&self.cast);
-        cmd.current_dir(&self.work)
-            .args(args)
-            .env("ETH_RPC_URL", &self.rpc);
-        for k in KEY_ENV_VARS {
-            cmd.env_remove(k);
-        }
-        let out = cmd.output().map_err(|e| format!("cast: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
+        let read_only = args
+            .first()
+            .is_some_and(|a| READ_ONLY_CAST.contains(&a.as_str()));
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let mut cmd = Command::new(&self.cast);
+            cmd.current_dir(&self.work)
+                .args(args)
+                .env("ETH_RPC_URL", &self.rpc);
+            for k in KEY_ENV_VARS {
+                cmd.env_remove(k);
+            }
+            let out = cmd.output().map_err(|e| format!("cast: {e}"))?;
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+            let err = format!(
                 "cast {}: {} {}",
                 args.first().map_or("", String::as_str),
                 String::from_utf8_lossy(&out.stderr).trim(),
                 String::from_utf8_lossy(&out.stdout).trim()
-            ));
+            );
+            if read_only && tries < READ_TRIES && transient_network_error(&err) {
+                std::thread::sleep(READ_RETRY_PAUSE);
+                continue;
+            }
+            return Err(err);
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
     /// Send a transaction from an unlocked account; returns its receipt's
@@ -1402,6 +1457,67 @@ pub fn parse_addr(s: &str) -> Result<[u8; 20], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THREATS L2-NET-1: a read-only call that fails once with a network error
+    /// is tried again and succeeds; a send is never tried twice; a revert (not a
+    /// network error) is not retried.
+    #[cfg(unix)]
+    #[test]
+    fn l2_net_1_a_read_is_tried_again_after_a_network_error_a_send_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = std::env::temp_dir().join(format!("onyx-l2net1-{}", std::process::id()));
+        std::fs::create_dir_all(&work).expect("dir");
+        // A fake cast: counts its calls in `calls`; fails the first call of each
+        // subcommand with the 2026-12-02 connect timeout, except `call`, which
+        // always reverts.
+        let fake = work.join("cast");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             echo \"$1\" >> calls\n\
+             if [ \"$1\" = call ]; then echo 'Error: execution reverted' >&2; exit 1; fi\n\
+             if [ ! -e \"seen-$1\" ]; then touch \"seen-$1\"; \
+             echo 'Error: error sending request: client error (Connect): Connection timed out (os error 110)' >&2; exit 1; fi\n\
+             echo 84532\n",
+        )
+        .expect("fake cast");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let c = CastChain {
+            announce_lead: None,
+            cast: fake,
+            rpc: "http://127.0.0.1:9".into(),
+            work: work.clone(),
+            registry: [0x11; 20],
+            coordinator: [0xab; 20],
+            finality: Finality::Finalized,
+            deployed: std::sync::OnceLock::new(),
+            receipt_signer: [0; 20],
+            reveal_key: None,
+            record_rounds: false,
+            beacon: None,
+            signers: Vec::new(),
+        };
+        let calls = || std::fs::read_to_string(work.join("calls")).unwrap_or_default();
+        assert_eq!(c.run(&["chain-id".into()]).expect("second try"), "84532");
+        assert_eq!(calls(), "chain-id\nchain-id\n");
+        let sent = c.run(&["send".into(), "--unlocked".into()]);
+        assert!(sent
+            .expect_err("not retried")
+            .contains("Connection timed out"));
+        assert_eq!(calls().matches("send").count(), 1, "a send runs once");
+        assert!(c
+            .run(&["call".into()])
+            .expect_err("revert")
+            .contains("reverted"));
+        assert_eq!(
+            calls().matches("call").count(),
+            1,
+            "a revert is not a network error"
+        );
+        assert!(transient_network_error("HTTP error 429 Too Many Requests"));
+        assert!(!transient_network_error("execution reverted: WrongPhase"));
+        std::fs::remove_dir_all(&work).ok();
+    }
 
     /// A signer that records what it was asked to send.
     #[derive(Debug, Default)]

@@ -1812,7 +1812,13 @@ fn contracts_json_matches_the_deployment_tables() {
         .collect();
     assert_eq!(
         deploy,
-        BTreeSet::from(["OnyxCorrections", "OnyxStorage", "OnyxStorage (v4)"])
+        BTreeSet::from([
+            "OnyxCorrections",
+            "OnyxStorage",
+            "OnyxStorage (v4)",
+            "OnyxSettlement (2026-12-02)",
+            "OnyxDisputes (2026-12-02)",
+        ])
     );
     // Every Onyx contract the tables list is in contracts.json (EARLY-3).
     let listed: BTreeSet<&str> = real
@@ -2445,8 +2451,8 @@ fn role_calls_have_the_pinned_selectors() {
     // Each getter is declared in the named contract's own source (the
     // settlement's roles live in OnyxLedger, which it extends).
     let file_of = |a: Abi| match a {
-        Abi::SettlementV1 => "OnyxLedger.sol",
-        Abi::RegistryV1 => "OnyxRegistry.sol",
+        Abi::SettlementV1 | Abi::SettlementV2 => "OnyxLedger.sol",
+        Abi::RegistryV1 | Abi::RegistryV2 => "OnyxRegistry.sol",
         Abi::SignedBookV1 => "OnyxSignedBook.sol",
         Abi::StorageV3 | Abi::StorageV4 => "OnyxStorage.sol",
         Abi::StakesV1 => "OnyxStakes.sol",
@@ -2455,6 +2461,7 @@ fn role_calls_have_the_pinned_selectors() {
         Abi::ReobserveV1 => "OnyxReobserve.sol",
         Abi::TestTokenV1 => "OnyxTestToken.sol",
         Abi::RevenueV1 => "OnyxRevenue.sol",
+        Abi::RevenueV3 => "OnyxRevenueV3.sol",
         other => panic!("{other:?} has no roles"),
     };
     let mut seen = 0;
@@ -2472,8 +2479,10 @@ fn role_calls_have_the_pinned_selectors() {
         );
         seen += 1;
     }
-    // 16 of list 1, and the treasury of the second storage contract.
-    assert_eq!(seen, 17, "every role call of the live contracts is checked");
+    // 16 of list 1, the treasury of the second storage contract (list 2),
+    // and six of the 2026-12-02 set (list 3): the settlement's coordinator,
+    // the registry's two roles and the revenue contract's three.
+    assert_eq!(seen, 23, "every role call of the live contracts is checked");
     let r = &calls[0];
     assert!(r.exclusion("0x12").is_err());
     assert!(
@@ -3075,8 +3084,15 @@ const LIST_1_KECCAK: &str = "0xa5b599c58c19f77f4629277c503570ec8b62dcbad30392406
 
 #[test]
 fn the_shipped_list_keeps_the_first_list_and_adds_storage_v4() {
-    let head = Contracts::load(&repo().join("deploy/early-record/contracts.json"))
+    let shipped = Contracts::load(&repo().join("deploy/early-record/contracts.json"))
         .expect("contracts.json");
+    // List 2 (`contracts-2.json` since list 3 came).
+    let head = shipped.on(parse_day("2026-11-20").expect("day")).clone();
+    assert_eq!(
+        h32_text(&head.hash),
+        LIST_2_KECCAK,
+        "contracts-2.json is list 2, byte for byte"
+    );
     let first = head.first();
     assert_eq!(h32_text(&first.hash), LIST_1_KECCAK);
     assert_eq!(
@@ -3122,5 +3138,628 @@ fn the_shipped_list_keeps_the_first_list_and_adds_storage_v4() {
     assert_eq!(
         head.of(Abi::StorageV3).map(|e| e.address.as_str()),
         Some("0x9244eeaf5053f90ca2fbce157a3446f828c5ee43")
+    );
+}
+
+// ------------------------------------------------------------------ a second settlement pair (list 3)
+
+/// The hash of list 2, `deploy/early-record/contracts-2.json`: every
+/// `day_close` from 2026-11-20 to 2026-12-05 names it.
+const LIST_2_KECCAK: &str = "0xa1bab7ff2fabbc433b048e359ba396d4583f30edd5c033e5523cf2cf162cb378";
+
+/// The settlement of the second pair (`settlement-v2`).
+pub(crate) const SETTLE2: [u8; 20] = [0x1a; 20];
+/// The disputes contract of the second pair (`disputes-v2`).
+pub(crate) const DISPUTES2: [u8; 20] = [0x1b; 20];
+/// The contracts of the 2026-12-02 set that are not read for events.
+const REGISTRY2: [u8; 20] = [0x1c; 20];
+const REVENUE3: [u8; 20] = [0x1d; 20];
+const BEACONS: [u8; 20] = [0x1e; 20];
+const ROUND_LIB: [u8; 20] = [0x1f; 20];
+
+/// `l` as the second pair emits it: a disputes log from the second
+/// disputes contract, any other from the second settlement.
+pub(crate) fn v2(mut l: ChainLog) -> ChainLog {
+    l.address = if l.address == DISPUTES {
+        DISPUTES2
+    } else {
+        SETTLE2
+    };
+    l
+}
+
+/// The list after `prev` (the file `prev_file`): the same contracts, the
+/// second pair read from block `v2_from`, and the contracts of the
+/// 2026-12-02 set that are not read; in force from `from_day`.
+pub(crate) fn pair_2_json_of(prev: &str, prev_file: &str, from_day: u32, v2_from: u64) -> String {
+    let mut v: Value = serde_json::from_str(prev).expect("json");
+    let e = |name: &str, abi: &str, a: &[u8; 20], from: Option<u64>| {
+        let mut x = json!({"name": name, "abi": abi, "address": addr_text(a), "doc": "test"});
+        if let Some(f) = from {
+            x["scan_from"] = json!(f);
+            x["scan_from_is"] = json!("deploy");
+            x["block_doc"] = json!("test");
+            x["block_quote"] = json!(format!("block {f}"));
+        }
+        x
+    };
+    let list = v["contracts"].as_array_mut().expect("list");
+    list.extend([
+        e(
+            "OnyxSettlement (v2)",
+            "settlement-v2",
+            &SETTLE2,
+            Some(v2_from),
+        ),
+        e(
+            "OnyxDisputes (v2)",
+            "disputes-v2",
+            &DISPUTES2,
+            Some(v2_from),
+        ),
+        e("OnyxRevenue (v3)", "revenue-v3", &REVENUE3, None),
+        e("OnyxRegistry (v2)", "registry-v2", &REGISTRY2, None),
+        e("OnyxBeaconStore", "beacon-store-v1", &BEACONS, None),
+        e("OnyxRound", "round-library-v1", &ROUND_LIB, None),
+    ]);
+    v["from_day"] = json!(day_text(from_day));
+    v["previous"] = json!({
+        "file": prev_file,
+        "keccak256": h32_text(&keccak256(prev.as_bytes())),
+    });
+    v.to_string()
+}
+
+/// The test list 1 and the second pair, as `contracts.json` over
+/// `contracts-1.json`.
+pub(crate) fn pair_2_json(from_day: u32, v2_from: u64) -> String {
+    pair_2_json_of(
+        &test_contracts_json(FROM),
+        "contracts-1.json",
+        from_day,
+        v2_from,
+    )
+}
+
+/// Both settlement pairs in one list with no history.
+fn both_pairs() -> Contracts {
+    let mut v: Value = serde_json::from_str(&pair_2_json(DAY, FROM)).expect("json");
+    let o = v.as_object_mut().expect("obj");
+    o.remove("from_day");
+    o.remove("previous");
+    Contracts::parse(v.to_string().as_bytes()).expect("both")
+}
+
+#[test]
+fn a_list_takes_a_second_settlement_pair_and_refuses_a_lone_half() {
+    let one = contracts();
+    let two = with_list_1(&pair_2_json(DAY + 2, FROM + 90_000)).expect("list 2");
+    // The same counted events and role getters as the first pair; the other
+    // tags of the set are not read for events.
+    assert_eq!(Abi::SettlementV2.events(), Abi::SettlementV1.events());
+    assert_eq!(Abi::DisputesV2.events(), Abi::DisputesV1.events());
+    assert_eq!(Abi::SettlementV2.roles(), Abi::SettlementV1.roles());
+    assert_eq!(Abi::RegistryV2.roles(), Abi::RegistryV1.roles());
+    assert_eq!(Abi::RevenueV3.roles(), Abi::RevenueV1.roles());
+    for a in [
+        Abi::RegistryV2,
+        Abi::RevenueV3,
+        Abi::BeaconStoreV1,
+        Abi::RoundLibraryV1,
+    ] {
+        assert!(!a.counted(), "{a:?}");
+    }
+    for a in [Abi::DisputesV2, Abi::BeaconStoreV1, Abi::RoundLibraryV1] {
+        assert!(a.roles().is_empty(), "{a:?}");
+    }
+    assert_eq!(Abi::SettlementV2.settlement(), Some(Abi::SettlementV2));
+    assert_eq!(Abi::DisputesV2.settlement(), Some(Abi::SettlementV2));
+    assert_eq!(Abi::DisputesV1.settlement(), Some(Abi::SettlementV1));
+    assert_eq!(Abi::StorageV4.settlement(), None);
+    // Two more addresses for the node, the same topics.
+    let (addrs, topics) = two.filter();
+    assert_eq!(addrs.len(), one.filter().0.len() + 2);
+    assert!(addrs.contains(&addr_text(&SETTLE2)) && addrs.contains(&addr_text(&DISPUTES2)));
+    assert_eq!(topics, one.filter().1);
+    let added: Vec<&str> = two
+        .added_since(two.first())
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(added, ["OnyxSettlement (v2)", "OnyxDisputes (v2)"]);
+    // The role getters of the new contracts, each at its own address.
+    let calls = role_calls(&two, 1);
+    let of = |a: &[u8; 20]| -> Vec<&str> {
+        calls
+            .iter()
+            .filter(|c| c.to == addr_text(a))
+            .map(|c| c.getter)
+            .collect()
+    };
+    assert_eq!(of(&SETTLE2), ["coordinator()"]);
+    assert_eq!(of(&REGISTRY2), ["owner()", "receiptSigner()"]);
+    assert_eq!(of(&REVENUE3), ["owner()", "reporter()", "treasury()"]);
+    assert!(of(&DISPUTES2).is_empty() && of(&BEACONS).is_empty() && of(&ROUND_LIB).is_empty());
+
+    let base: Value = serde_json::from_str(&pair_2_json(DAY + 2, FROM + 90_000)).expect("json");
+    let refused = |f: &dyn Fn(&mut Value), why: &str| {
+        let mut v = base.clone();
+        f(&mut v);
+        let e = with_list_1(&v.to_string())
+            .map(|_| ())
+            .expect_err(why)
+            .to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    let n = one.file.contracts.len();
+    assert_eq!(base["contracts"][n]["abi"], json!("settlement-v2"));
+    // One half of a pair alone: its disputes logs would have no shards.
+    let together = "a settlement and its disputes contract come together";
+    refused(
+        &|v| {
+            v["contracts"].as_array_mut().expect("list").remove(n + 1);
+        },
+        together,
+    );
+    refused(
+        &|v| {
+            v["contracts"].as_array_mut().expect("list").remove(n);
+        },
+        together,
+    );
+    // The new pair under the first pair's tags: one id space for two
+    // contracts (the conflict).
+    let twice = "a second contract with a counted ABI";
+    refused(
+        &|v| v["contracts"][n]["abi"] = json!("settlement-v1"),
+        twice,
+    );
+    refused(
+        &|v| v["contracts"][n + 1]["abi"] = json!("disputes-v1"),
+        twice,
+    );
+    refused(
+        &|v| v["contracts"][n]["abi"] = json!("settlement-v3"),
+        "settlement-v3",
+    );
+}
+
+/// The second pair's work gives the rows the first pair's gives, under its
+/// own disputes contract; the two settlements' rounds, shards and cases
+/// never meet, though both number their rounds from 1 and a shard id can
+/// come again.
+#[test]
+fn settlement_v2_work_is_counted_like_v1_and_kept_apart() {
+    let c = both_pairs();
+    let (shard, root, root2, case) = (h(0x51), h(0x52), h(0x53), h(0x91));
+    let run =
+        |logs: &[ChainLog]| State::new(&c).apply(&c, FROM, FROM + 1000, logs, &Views::default());
+    // Round 7, shard 0x51 on both settlements: other miners, other roots.
+    let first = vec![
+        committed(100, 0, 7, shard, MINER_A),
+        revealed(101, 0, 7, shard, MINER_A, root),
+        verdict(102, 0, 7, shard, VALIDATOR, 0),
+        finalized(103, 0, 7, shard, root),
+    ];
+    let second = vec![
+        v2(committed(100, 1, 7, shard, MINER_B)),
+        v2(revealed(101, 1, 7, shard, MINER_B, root2)),
+        v2(verdict(102, 1, 7, shard, VALIDATOR_2, 0)),
+        v2(finalized(103, 1, 7, shard, root2)),
+    ];
+    let both = [first.clone(), second.clone()].concat();
+    let with = |extra: &[ChainLog]| [both.clone(), extra.to_vec()].concat();
+    let rows = run(&with(&[
+        v2(released(104, 0, 7, shard)),
+        released(104, 1, 7, shard),
+    ]))
+    .expect("apply");
+    let cell = |r: &Row| {
+        (
+            r.kind,
+            r.contract.clone(),
+            r.who.clone(),
+            r.subject.clone(),
+            r.detail.clone(),
+        )
+    };
+    let rs = format!("7:{}", h32_text(&shard));
+    let (d1, d2) = (addr_text(&DISPUTES), addr_text(&DISPUTES2));
+    let want = |d: &str, miner: &[u8; 20], v: &[u8; 20]| {
+        vec![
+            (
+                Kind::L1Root,
+                d.to_string(),
+                addr_text(miner),
+                rs.clone(),
+                "winner".to_string(),
+            ),
+            (
+                Kind::L1Verdict,
+                d.to_string(),
+                addr_text(v),
+                rs.clone(),
+                "agree".to_string(),
+            ),
+        ]
+    };
+    assert_eq!(
+        rows.iter().map(cell).collect::<Vec<_>>(),
+        [
+            want(&d2, &MINER_B, &VALIDATOR_2),
+            want(&d1, &MINER_A, &VALIDATOR)
+        ]
+        .concat()
+    );
+    // The version takes both pairs' rows of one subject.
+    let v = write_day(DAY, &rows, &close_for(&c, FROM, FROM + 1000)).expect("version");
+    assert_eq!(v.rows, 5);
+
+    // Each pair needs its own earlier logs: the other settlement's commit or
+    // root does not stand in.
+    let no_root = [
+        first.clone(),
+        vec![
+            v2(committed(100, 1, 7, shard, MINER_B)),
+            v2(revealed(101, 1, 7, shard, MINER_B, root)),
+            v2(released(104, 0, 7, shard)),
+        ],
+    ]
+    .concat();
+    assert!(matches!(run(&no_root), Err(EarlyError::Join(m)) if m.contains("Finalized")));
+    let no_commit = [
+        first.clone(),
+        vec![
+            v2(revealed(101, 1, 7, shard, MINER_B, root)),
+            v2(finalized(103, 1, 7, shard, root)),
+            v2(released(104, 0, 7, shard)),
+        ],
+    ]
+    .concat();
+    assert!(matches!(run(&no_commit), Err(EarlyError::Join(m)) if m.contains("Committed")));
+    // A case on one settlement's shard leaves the other's shard of the same
+    // id; the same case id on both disputes contracts is two cases.
+    let rows = run(&with(&[
+        case_opened(104, 0, case, 7, shard),
+        v2(released(104, 1, 7, shard)),
+    ]))
+    .expect("a case on the first");
+    assert_eq!(
+        rows.iter().map(cell).collect::<Vec<_>>(),
+        want(&d2, &MINER_B, &VALIDATOR_2)
+    );
+    let rows = run(&with(&[
+        v2(case_opened(104, 0, case, 7, shard)),
+        released(104, 1, 7, shard),
+    ]))
+    .expect("a case on the second");
+    assert_eq!(
+        rows.iter().map(cell).collect::<Vec<_>>(),
+        want(&d1, &MINER_A, &VALIDATOR)
+    );
+    let two_cases = with(&[
+        case_opened(104, 0, case, 7, shard),
+        v2(case_opened(104, 1, case, 7, shard)),
+        v2(case_closed(105, 0, case, 3)),
+    ]);
+    assert!(run(&two_cases).expect("two cases").is_empty());
+    let mut closed_twice = two_cases.clone();
+    closed_twice.push(v2(case_closed(105, 1, case, 3)));
+    assert!(
+        matches!(run(&closed_twice), Err(EarlyError::Join(m)) if m.contains("without its CaseOpened"))
+    );
+    closed_twice.pop();
+    closed_twice.push(case_closed(105, 1, case, 3));
+    assert!(run(&closed_twice).expect("each closes its own").is_empty());
+    // The end of the second pair's case (a Finalized) is not the first's.
+    let ends = vec![
+        committed(100, 0, 7, shard, MINER_A),
+        revealed(101, 0, 7, shard, MINER_A, root),
+        v2(committed(100, 1, 7, shard, MINER_B)),
+        v2(finalized(103, 1, 7, shard, root2)),
+        v2(case_opened(103, 2, case, 7, shard)),
+        v2(finalized(104, 0, 7, shard, root2)),
+        finalized(104, 1, 7, shard, root),
+        released(105, 0, 7, shard),
+    ];
+    let rows = run(&ends).expect("ends");
+    assert_eq!(who(&rows, Kind::L1Root), [addr_text(&MINER_A)]);
+    // A round voided on one settlement leaves the other's round.
+    let rows = run(&[
+        committed(100, 0, 7, shard, MINER_A),
+        second[0].clone(),
+        second[1].clone(),
+        second[3].clone(),
+        round_voided(103, 2, 7),
+        v2(released(104, 0, 7, shard)),
+    ])
+    .expect("void on the first");
+    assert_eq!(who(&rows, Kind::L1Root), [addr_text(&MINER_B)]);
+    assert!(matches!(
+        run(&with(&[v2(round_voided(104, 0, 7)), v2(released(104, 1, 7, shard))])),
+        Err(EarlyError::Join(m)) if m.contains("Finalized")
+    ));
+    // The saved state: the first pair where it always was, the second under
+    // its settlement's address; a shard the second settlement says has
+    // ended is dropped there only.
+    let mut s = State::new(&c);
+    s.apply(
+        &c,
+        FROM,
+        FROM + 1000,
+        &[
+            committed(100, 0, 7, shard, MINER_A),
+            v2(committed(100, 1, 7, shard, MINER_B)),
+            v2(committed(100, 2, 8, shard, MINER_B)),
+            v2(case_opened(101, 0, case, 7, shard)),
+        ],
+        &Views::default(),
+    )
+    .expect("apply");
+    let j: Value = serde_json::from_slice(&s.to_json()).expect("json");
+    let s2 = addr_text(&SETTLE2);
+    let rs8 = format!("8:{}", h32_text(&shard));
+    assert_eq!(
+        j["shards"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        Some(vec![rs.clone()])
+    );
+    assert_eq!(
+        j["shards_at"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        Some(vec![format!("{s2}:{rs8}")])
+    );
+    assert_eq!(
+        j["cases_at"],
+        json!({ format!("{s2}:{}", h32_text(&case)): format!("{s2}:{rs}") })
+    );
+    assert_eq!(State::from_json(&s.to_json()).expect("back"), s);
+    assert_eq!(s.unfinalized_shards(), [(7, shard, rs.clone())]);
+    let at = s.unfinalized_shards_at(&s2);
+    assert_eq!(at, [(8, shard, format!("{s2}:{rs8}"))]);
+    assert!(s.unfinalized_shards_at(&addr_text(&SETTLE)).is_empty());
+    s.drop_shard(&at[0].2);
+    assert!(s.unfinalized_shards_at(&s2).is_empty());
+    assert_eq!(s.unfinalized_shards().len(), 1);
+    // Without a second pair the state has no new field at all.
+    let one = contracts();
+    let mut old = State::new(&one);
+    old.apply(&one, FROM, FROM + 1000, &full_day(), &Views::default())
+        .expect("apply");
+    let text = String::from_utf8(old.to_json()).expect("utf8");
+    assert!(!text.contains("shards_at") && !text.contains("cases_at"));
+    // A list without the second pair never takes its logs.
+    assert!(matches!(
+        State::new(&one).apply(&one, FROM, FROM + 1000, &second, &Views::default()),
+        Err(EarlyError::Log(m)) if m.contains("does not list")
+    ));
+}
+
+/// The first pair through its history, then the second pair from its deploy
+/// block: days built with the first list keep every byte when the file has a
+/// newer list, and the first version of the newer list holds the second
+/// pair's rows from its `scan_from` block on.
+#[test]
+fn a_v1_then_v2_pair_history_keeps_old_days_and_counts_the_new_pair() {
+    let one = contracts();
+    let (b2, b3) = (FROM + 86_400, FROM + 2 * 86_400);
+    let v2_from = b2 + 500;
+    let two = with_list_1(&pair_2_json(DAY + 2, v2_from)).expect("list 2");
+    let (s1, s2, s8, root) = (h(0x51), h(0x55), h(0x58), h(0x52));
+    let day1 = full_day();
+    // Day 2: the first settlement works; the second is deployed, releases a
+    // shard and starts another.
+    let day2_v1 = vec![
+        committed(b2 + 10, 0, 8, s8, MINER_A),
+        revealed(b2 + 11, 0, 8, s8, MINER_A, root),
+        finalized(b2 + 12, 0, 8, s8, root),
+        released(b2 + 13, 0, 8, s8),
+    ];
+    let day2_v2 = [
+        v2(committed(v2_from + 1, 0, 1, s1, MINER_B)),
+        v2(revealed(v2_from + 2, 0, 1, s1, MINER_B, root)),
+        v2(finalized(v2_from + 3, 0, 1, s1, root)),
+        v2(released(v2_from + 4, 0, 1, s1)),
+        v2(committed(v2_from + 5, 0, 1, s2, MINER_A)),
+    ];
+    let day3 = vec![
+        v2(revealed(b3 + 1, 0, 1, s2, MINER_A, root)),
+        v2(finalized(b3 + 2, 0, 1, s2, root)),
+        v2(released(b3 + 3, 0, 1, s2)),
+    ];
+    let v = Views::default();
+    // As published: the first list alone.
+    let mut a = State::new(&one);
+    let a1 = a
+        .record_day(&one, &day1, &v, DAY, &close_for(&one, FROM, b2 - 1))
+        .expect("day 1");
+    let a2 = a
+        .record_day(&one, &day2_v1, &v, DAY + 1, &close_for(&one, b2, b3 - 1))
+        .expect("day 2");
+    // With the newer list in the file: the same bytes on both days.
+    let mut b = State::new(two.first());
+    let c1 = two.on(DAY);
+    let b1 = b
+        .record_day(c1, &day1, &v, DAY, &close_for(c1, FROM, b2 - 1))
+        .expect("day 1");
+    let c2 = two.on(DAY + 1);
+    let b2v = b
+        .record_day(c2, &day2_v1, &v, DAY + 1, &close_for(c2, b2, b3 - 1))
+        .expect("day 2");
+    assert_eq!(
+        (b1.csv.as_str(), b2v.csv.as_str()),
+        (a1.csv.as_str(), a2.csv.as_str())
+    );
+    assert_eq!(b.to_json(), a.to_json());
+    assert!(!b2v.csv.contains(&addr_text(&DISPUTES2)));
+    // Day 3, the newer list's first day: the second pair is read from its
+    // scan_from block, the first pair's day-2 logs are not read again.
+    let c3 = two.on(DAY + 2);
+    assert_eq!(c3.hash, two.hash);
+    let late = b.late(c3, b3).expect("late").expect("a late range");
+    assert_eq!(
+        late,
+        Late {
+            from_block: v2_from,
+            contracts: BTreeSet::from([addr_text(&SETTLE2), addr_text(&DISPUTES2)]),
+        }
+    );
+    let read: Vec<ChainLog> = [&day2_v1[..], &day2_v2[..], &day3[..]].concat();
+    let logs = late.keep(b3, read.clone());
+    assert_eq!(logs.len(), day2_v2.len() + day3.len());
+    let close = DayClose {
+        late: Some(late.clone()),
+        ..close_for(c3, b3, b3 + 86_399)
+    };
+    // Without the late logs, the second pair's Released has no Finalized.
+    assert!(b
+        .clone()
+        .record_day(c3, &day3, &v, DAY + 2, &close)
+        .is_err());
+    let b3v = b.record_day(c3, &logs, &v, DAY + 2, &close).expect("day 3");
+    let lines: Vec<&str> = b3v.csv.lines().skip(1).collect();
+    let d2 = addr_text(&DISPUTES2);
+    assert_eq!(lines.len(), 3, "{}", b3v.csv);
+    // The late root of day 2 first, in day 3's version, with its own block.
+    assert!(lines[0].contains(&format!(",2026-11-16,l1_root,{},", addr_text(&MINER_B))));
+    assert!(lines[0].contains(&d2) && lines[0].contains(&format!(",{},0,", v2_from + 4)));
+    assert!(lines[1].contains(&format!(",2026-11-16,l1_root,{},", addr_text(&MINER_A))));
+    assert!(lines[1].contains(&d2) && lines[1].contains(&format!(",{},0,", b3 + 3)));
+    assert!(lines[2].contains(",day_close,"));
+    assert!(lines[2].contains(&format!("contracts={};", h32_text(&two.hash))));
+    assert_eq!(b.contracts, h32_text(&two.hash));
+    let m1 = build(&b1.csv, None, T0);
+    let m2 = build(&b2v.csv, Some(&m1), T0 + 86_400);
+    let m3 = build(&b3v.csv, Some(&m2), T0 + 2 * 86_400);
+    m3.check_successor(&m2).expect("day 3 follows day 2");
+}
+
+#[test]
+fn the_shipped_list_3_keeps_list_2_and_adds_the_2026_12_02_set() {
+    let head = Contracts::load(&repo().join("deploy/early-record/contracts.json"))
+        .expect("contracts.json");
+    let two = head.previous.as_deref().expect("list 2");
+    assert_eq!(h32_text(&two.hash), LIST_2_KECCAK);
+    assert_eq!(
+        h32_text(&keccak256(
+            &std::fs::read(repo().join("deploy/early-record/contracts-2.json")).expect("list 2")
+        )),
+        LIST_2_KECCAK
+    );
+    assert_eq!(h32_text(&head.first().hash), LIST_1_KECCAK);
+    assert_eq!(head.from_day, parse_day("2026-12-06"));
+    assert_eq!(
+        h32_text(&head.on(parse_day("2026-12-05").expect("day")).hash),
+        LIST_2_KECCAK
+    );
+    assert_eq!(
+        head.on(parse_day("2026-12-06").expect("day")).hash,
+        head.hash
+    );
+    // Every entry of list 2 is kept in its place. The four of the
+    // 2026-10-27 set lose only their row label: the table's rows now hold
+    // the 2026-12-02 set, and the text below it names the old one.
+    let n = two.file.contracts.len();
+    let moved = [
+        "0xe4be87932d29ecb85c332ef7057e12a7a83aae8f",
+        "0x43dc8ca60fa7b4b99284d60aa909d6f54b552c5d",
+        "0xa32d520380362378d22a7a51993678c7fbbfe44d",
+        "0x497389e04f7d58e07a79ac8d395c3927aecbdf2b",
+    ];
+    for (old, new) in two.file.contracts.iter().zip(&head.file.contracts[..n]) {
+        let mut want = old.clone();
+        if moved.contains(&old.address.as_str()) {
+            assert!(old.doc_row.is_some(), "{}", old.name);
+            want.doc_row = None;
+        }
+        assert_eq!(new, &want);
+    }
+    // The 2026-12-02 set: the settlement and its disputes contract counted
+    // from their deploy blocks, the others for their roles or not read.
+    type Entry<'a> = (&'a str, Abi, &'a str, Option<u64>, Option<ScanFrom>);
+    let new: Vec<Entry> = head.file.contracts[n..]
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.abi,
+                e.address.as_str(),
+                e.scan_from,
+                e.scan_from_is,
+            )
+        })
+        .collect();
+    let deploy = Some(ScanFrom::Deploy);
+    assert_eq!(
+        new,
+        [
+            (
+                "OnyxSettlement (2026-12-02)",
+                Abi::SettlementV2,
+                "0xf06545dac2bed876b4d8571672cdff9a924d715a",
+                Some(66_603_198),
+                deploy
+            ),
+            (
+                "OnyxDisputes (2026-12-02)",
+                Abi::DisputesV2,
+                "0xd2fd6b9e83a2d6b0f0eb98bcbb2fbfaa4356fdf1",
+                Some(66_603_186),
+                deploy
+            ),
+            (
+                "OnyxRevenue (2026-12-02)",
+                Abi::RevenueV3,
+                "0x5405b3bcbf000330bb169b3a1003072ffafa33d1",
+                None,
+                None
+            ),
+            (
+                "OnyxRegistry (2026-12-02)",
+                Abi::RegistryV2,
+                "0x2256cee1ca9f3d9673d7662e53c65d87b826387b",
+                None,
+                None
+            ),
+            (
+                "OnyxBeaconStore",
+                Abi::BeaconStoreV1,
+                "0xa1f6d2442cefa7b5ee58b1a5f77a5175461fb746",
+                None,
+                None
+            ),
+            (
+                "OnyxRound",
+                Abi::RoundLibraryV1,
+                "0xbc5ecec9d2d6dc0c3968826c6cf56f4918750627",
+                None,
+                None
+            ),
+        ]
+    );
+    let added: Vec<&str> = head
+        .added_since(two)
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        added,
+        ["OnyxSettlement (2026-12-02)", "OnyxDisputes (2026-12-02)"]
+    );
+    // The first day of list 3 reads the new pair from the earlier of the two
+    // deploy blocks.
+    let mut s = State::new(head.first());
+    s.contracts = h32_text(&two.hash);
+    assert_eq!(
+        s.late(&head, 66_900_000)
+            .expect("late")
+            .map(|l| l.from_block),
+        Some(66_603_186)
+    );
+    assert_eq!(
+        head.of(Abi::SettlementV1).map(|e| e.address.as_str()),
+        Some("0xe4be87932d29ecb85c332ef7057e12a7a83aae8f")
     );
 }

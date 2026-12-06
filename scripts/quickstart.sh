@@ -6,7 +6,7 @@
 # commits and reveals, the round's result is matched on chain, and a changed value is refused.
 #
 # Usage: scripts/quickstart.sh [subject]
-#   subject  default usgs.earthquakes.m5_world:2026-07-19 (any day the hosted node serves)
+#   subject  default usgs.earthquakes.m5_world:2026-08-24 (any day the hosted node serves)
 # Env: ONYX_API_URL (https://onyx.cryptagraph.com), ONYX_RPC (https://sepolia.base.org),
 #      ONYX_REGISTRY (the hosted deployment's OnyxRegistry; docs/ops/deployment.md)
 # Needs: curl, python3, a Rust toolchain (the first run builds the checker, a few minutes) and
@@ -16,8 +16,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 API=${ONYX_API_URL:-https://onyx.cryptagraph.com}
 RPC=${ONYX_RPC:-https://sepolia.base.org}
-REGISTRY=${ONYX_REGISTRY:-0x497389e04f7d58e07a79ac8d395c3927aecbdf2b}
-SUBJECT=${1:-usgs.earthquakes.m5_world:2026-07-19}
+REGISTRY=${ONYX_REGISTRY:-0x2256cee1ca9f3d9673d7662e53c65d87b826387b}
+SUBJECT=${1:-usgs.earthquakes.m5_world:2026-08-24}
 METRIC=usgs.earthquakes.m5_count
 CAST=$(command -v cast || echo "$HOME/.foundry/bin/cast")
 [ -x "$CAST" ] || { echo "Foundry's cast is needed for the on-chain read (https://getfoundry.sh)" >&2; exit 2; }

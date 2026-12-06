@@ -1,159 +1,159 @@
 {
- "note": "Ladders of the Base Sepolia level-2 values (ROADMAP B6), as the client check (`level2-check`, ADR-0048) accepted them from https://onyx.cryptagraph.com after checking each round off chain and on chain at the registry: earthquakes and the Denver high on 2026-10-27; the Treasury cash balance, New York's high and rain, Denver's rain and Los Angeles earthquakes on 2026-10-29 (contributor loop CL1); the Treasury's daily deposits, the first manifest source, on 2026-10-30 (CL3, `level2-manifest check`). No value is in a ladder: `value` is its keccak key.",
+ "note": "Ladders of the Base Sepolia level-2 values (ROADMAP B6), as the client check (`level2-check`, ADR-0048; `level2-manifest check` for the Treasury's daily deposits) accepted them from https://onyx.cryptagraph.com after checking each round off chain and on chain at the registry: all eight from the rounds run on 2026-12-02 and 2026-12-03 on the registry of the batched redeploy of 2026-12-02. The first rounds of these series (2026-10-27 to 2026-10-30, contributor loop CL1 and CL3) are on the registry before it. No value is in a ladder: `value` is its keccak key.",
  "chainId": 84532,
- "registry": "0x497389e04f7d58e07a79ac8d395c3927aecbdf2b",
- "checked": "2026-10-30",
+ "registry": "0x2256cee1ca9f3d9673d7662e53c65d87b826387b",
+ "checked": "2026-12-03",
  "values": [
   {
    "id": "usgs",
    "metric": "usgs.earthquakes.m5_count",
-   "subject": "usgs.earthquakes.m5_world:2026-07-19",
-   "round": "0x1dba7dafe04d5b36da6dbba568e6834f887230c1185f29e7764d88ec20ad071c",
+   "subject": "usgs.earthquakes.m5_world:2026-08-24",
+   "round": "0x395e1f632c1ff9ded7708eceeb9b0c1f8c3e70e7eef447f064352608246a4672",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793059500,
-      "evidence": "0x100129e003055e76b79df71b695b778f3be0444b5a28a2fbf7f2dc4e54fc9d49",
+      "at": 1796169900,
+      "evidence": "0xae8a833a2cb47529817022cd2da2b7cfb263664c06cf54ff18e455a0e4593827",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0xc0982cef162cdd63e6cc57cbb25366732bbfead5134304e1b94d6dac23ab8363"
+    "value": "0xbfd8ff51853bb50b341ff7fa92abef499f11977bbf84a30bd750d5a6e6bae255"
    }
   },
   {
    "id": "ncei",
    "metric": "noaa.ghcnd.usw00003017.tmax",
-   "subject": "noaa.ghcnd.usw00003017:2026-09-27",
-   "round": "0xbdb43692a4582cf451a3c4e68c12c61d5bb2c8de975256c53cf6d6d1b13d2228",
+   "subject": "noaa.ghcnd.usw00003017:2026-11-02",
+   "round": "0xc80a1783157be84fcd610bf27903c4b9e8fe3a09773413565b6f41845fbe21e7",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793059500,
-      "evidence": "0x0ab9bee9537a31c65a16a47541293093b6c9156f9d1786ece6c470b57235ef6d",
+      "at": 1796169900,
+      "evidence": "0x2432958f631bcf1b2835590e6f55c53f8a78f6aedf4d730ad1aecb753eaf4e18",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0x2f23fb20cade1b16b74761c0e2ada52ef111050c4f9d05758cffef95bb808e66"
+    "value": "0xeb850a9cc0becfa9c7b2ff95703bca976bd160cfeaa4588291330e43a570f78d"
    }
   },
   {
    "id": "tga",
    "metric": "us.treasury.tga_closing_balance",
-   "subject": "us.treasury.operating_cash:2026-10-27",
-   "round": "0xc586867191bb1cb2658589489c95efbee5950733dc92aaefa0937350fdba42eb",
+   "subject": "us.treasury.operating_cash:2026-12-01",
+   "round": "0x853bd6d1ec3ba28e41219a0f02617fe8d614ea896be1a2485c2df62d36a343c5",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793232300,
-      "evidence": "0x08c007410931d0e70c1a2bd2388be3602ed3154924da4b1bacff51cc2dc05313",
+      "at": 1796256300,
+      "evidence": "0x3e516306b8d7a4efe910b778f4d7314a513f9018c29b808940b2390faae8d554",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0x72bf84d53cc7a3ec27bedc81aae3d55a3ed143c9312159f982b9efdc8dc48c20"
+    "value": "0xaf81b0cb8b8e82a522519911035f85c7037ecfed59a450f18879ffe876ba97bb"
    }
   },
   {
    "id": "ny-tmax",
    "metric": "noaa.ghcnd.usw00094728.tmax",
-   "subject": "noaa.ghcnd.usw00094728:2026-09-27",
-   "round": "0xaddc3ee67a10cd7913b4e0754933c9059de21aff402d78d28f9268e513c88b1d",
+   "subject": "noaa.ghcnd.usw00094728:2026-11-03",
+   "round": "0x19799b292413a054ef8c635176a64b4d654cfd6786814f8e7bb22d048461ec94",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793059500,
-      "evidence": "0xc17bfa3fd9f7aa7e5e4e560e95ce2f50deafa57137509a6a82aa76d98f327317",
+      "at": 1796256300,
+      "evidence": "0x767affb1137630e10fbee09b62e0b6c2ec6af7aa7056233fbce841859b131fba",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0xf4d0b14676125d3547810e7a5cbd2238fb51f59fea509d72ec6a933121017ed6"
+    "value": "0x49566e5393d7e628236f38faf635f65ba54bdb970419d30ce10434f4145ca904"
    }
   },
   {
    "id": "ny-prcp",
    "metric": "noaa.ghcnd.usw00094728.prcp",
-   "subject": "noaa.ghcnd.usw00094728:2026-09-27",
-   "round": "0xf5fb60e4988bd5e6f5b6f3f5a76b987db6f0d7aa4d865dd06406a5bc2868ba06",
+   "subject": "noaa.ghcnd.usw00094728:2026-11-03",
+   "round": "0x971c3e74d7e70ea930e4109c6877f9eb9be7448c1df7efd766f719d4fed68ab7",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793059500,
-      "evidence": "0xa599055ff74e9672cdc62f5805a91621ec17e8bf5c8e268e5deeeb2bc3265f0f",
+      "at": 1796256300,
+      "evidence": "0x245d0f84e0e758d9b0271b1cd8e4ac7d229fa9236a302a2aa63eb89a32c7fc9c",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0x604a45fe1076c21872b38d0eeb427224969cb5ce3ff6458472db1863fff08355"
+    "value": "0x3eeaadb42eaf01c0030303e5a443575886675e05686004f83d24bc576f52bc33"
    }
   },
   {
    "id": "den-prcp",
    "metric": "noaa.ghcnd.usw00003017.prcp",
-   "subject": "noaa.ghcnd.usw00003017:2026-09-27",
-   "round": "0x61994924db56214176fc19dce131fb34fdb5c7e1b51f53ad36aeb09ce6076098",
+   "subject": "noaa.ghcnd.usw00003017:2026-11-02",
+   "round": "0x130d714b3cd30586b446731c4608a0a899f402418305b015da43cb0688f4a4eb",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793059500,
-      "evidence": "0xe0a7b9ec344263cf318bb5f6f78f11cbdc16ae8314bddde29a1386695e8f5df5",
+      "at": 1796169900,
+      "evidence": "0xa8fbb7e4909468fc4b62e6a7d491f872461aba2527a39b3125a95e69097d1eab",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0x0310eb7713af44de4a5016de0c459f6a5789fdb922a5ffccdd85e02450951f4f"
+    "value": "0xb24b337d781aa39ce210c582150769f2e427aa93dbfe1e93f3c714ec011ac418"
    }
   },
   {
    "id": "la300",
    "metric": "usgs.earthquakes.la300km_m2_5_count",
-   "subject": "usgs.earthquakes.la300km_m2_5:2026-07-20",
-   "round": "0x8efb57d811853ef8695e00a85fbb47e73d5f90e68979bd6d138f4587b0f9cd8a",
+   "subject": "usgs.earthquakes.la300km_m2_5:2026-08-24",
+   "round": "0xe4afe356518488a0f48fedeb171c1227d2efef7f7f9666cffa0cc0daa52af39c",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793145900,
-      "evidence": "0xcef2e6ce9e2f11c6f9f4654de0d4d5a2575630719158c28a8dd93f40912012ca",
+      "at": 1796169900,
+      "evidence": "0x98e3ed8ea5392f62b55f7fc69e5d00433126142232818cfc5297f98ffb73b6c8",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0x9f84f26a150e7123fb8e48c5069489383bae64d0b113c41062ad3f518b1a6a73"
+    "value": "0x5c60f35f756c147a11a9fc354ed673a473777086680f7de70b8ad2c4526c030a"
    }
   },
   {
    "id": "tga-deposits",
    "metric": "us.treasury.tga_total_deposits",
-   "subject": "us.treasury.tga_deposits:2026-10-28",
-   "round": "0xe0001998052d14c709f552c542da326f7a3baf343b9da41627c6e91a7ad836cf",
+   "subject": "us.treasury.tga_deposits:2026-12-01",
+   "round": "0x39c59103626d306ccc372ee2bf50fcd0783eda923208955e22d52ac16dc1d6a3",
    "ladder": {
     "level": 2,
     "steps": [
      {
-      "at": 1793318700,
-      "evidence": "0x7541a307328bc2cc6f2fd70acf9e9212bff68d0505df996ddece624a11d3e65a",
+      "at": 1796256300,
+      "evidence": "0x3c5a16df773993f271189a53b2b9cef180626d1bb0b1d4a188f80ecfde70fb0e",
       "level": 2,
       "name": "re-observed",
       "record": "OnyxRegistry.ObservationRecorded"
      }
     ],
-    "value": "0xef0ed240ea275454ef09b85cba3567f4aa653e03794418c75302ba2da1e8d6a1"
+    "value": "0x04f6b68e70fd0cfc0610b1f38173db49709e3e6dc9bdb185289d2ce6ce358bc8"
    }
   }
  ]

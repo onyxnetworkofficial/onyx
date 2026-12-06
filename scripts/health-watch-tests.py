@@ -38,7 +38,7 @@ spec.loader.exec_module(hw)
 NOW = 1_800_000_000
 DEPLOYER = "0x80c91f45b8353ff5c2b1e4c127a2a21746b37972"
 OPERATOR = "0xf1b27c3f48e9972eb8050e6dff8594e05e3e488c"
-REVENUE = "0xa32d520380362378d22a7a51993678c7fbbfe44d"
+REVENUE = "0x5405b3bcbf000330bb169b3a1003072ffafa33d1"
 USDC = "0x036cbd53842c5426634e7929541ec2318f3dcf7e"
 # The real socket timeout behind the virtual transport: a cap on a broken fake server only. A
 # healthy answer from 127.0.0.1 never comes near it, however loaded the machine.

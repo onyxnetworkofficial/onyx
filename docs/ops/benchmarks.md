@@ -1,7 +1,7 @@
 # Benchmarks
 
 Measured 2026-10-08 on an AMD Ryzen 5 5600X (6 cores / 12 threads, 60 GiB RAM), Linux, rustc 1.98.0,
-release builds, wasmi 2.0.0 (the engine is 2.0.5 since 2026-12-02: fuel +0.4 to 0.7 %, times not measured again), wasmtime 49.0.2 (numbers measured on 49.0.2; the pin is 49.0.6 since 2026-11-19). Numbers are wall-clock and vary by machine; rerun with
+release builds, wasmi 2.0.0 (the engine is 2.0.5 since 2026-12-02: fuel +0.4 to 0.7 %, times not measured again), wasmtime 49.0.2 (numbers measured on 49.0.2 with parallel compilation; the pin is 48.0.11, compiling on one thread, since 2026-12-06: THREATS DEP-11). Numbers are wall-clock and vary by machine; rerun with
 the commands below before relying on them. Nothing here is a claim about other projects. The
 benchmarks below were rerun on 2026-11-03 (first section, which names the two that were not); the
 older sections keep their numbers.

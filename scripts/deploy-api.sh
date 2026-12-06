@@ -103,6 +103,14 @@ trap 'rm -rf "$stage"' EXIT
 # firewall cap of 128 connections per address below counts on it; the gate's --check-config reads it).
 grep -vE '^(#|ONYX_PUBLIC_URL=|ONYX_RPC_URL=|ONYX_LISTEN=|ONYX_TRUSTED_PROXIES=|ONYX_MAX_INFLIGHT_PER_CLIENT=|ONYX_INDEX_HEALTH=|ONYX_PAYMENTS=|ONYX_OBSERVATIONS=|ONYX_OBSERVATION_TEMPLATES=|ONYX_TRACK_PUBLICATIONS=|ONYX_USAGE=|ONYX_PUBLISHER_POINTERS=|ONYX_BULK_[A-Z_]*=)' \
   "$export_dir/node.service.env" > "$stage/node.env"
+# Settings the node takes only with payments on (crates/onyx-node/src/config.rs refuses them with
+# ONYX_PAYMENTS off): an export from a run with payments carries them, and with payments off here
+# the new binary's --check-config would refuse the deploy (THREATS OPS-REDEPLOY-2).
+if [ "$payments" = off ]; then
+  dropped=$(grep -cE '^(ONYX_REVENUE_FORWARDERS|ONYX_PREPAID)=' "$stage/node.env" || true)
+  sed -i -E '/^(ONYX_REVENUE_FORWARDERS|ONYX_PREPAID)=/d' "$stage/node.env"
+  [ "$dropped" = 0 ] || echo "payments off: $dropped payment-only setting(s) of the export left out (ONYX_REVENUE_FORWARDERS, ONYX_PREPAID)"
+fi
 cat >> "$stage/node.env" <<EOF
 ONYX_LISTEN=127.0.0.1:8080
 ONYX_PUBLIC_URL=https://$domain
@@ -210,7 +218,10 @@ fi
 
 remote=onyx-api-stage
 ssh "$host" "rm -rf ~/$remote && install -d -m 700 ~/$remote"
-scp -q "$bin" "$stage/node.env" "$stage/onyx-node.service" "$export_dir/deployment.json" \
+# The binary lands as onyx-node, whatever its file name here (deploy-node-gate.sh and step 2 read
+# that name; a copy named after its commit was refused, THREATS OPS-REDEPLOY-2).
+scp -q "$bin" "$host:$remote/onyx-node"
+scp -q "$stage/node.env" "$stage/onyx-node.service" "$export_dir/deployment.json" \
   "$export_dir/catalog.json" deploy/caddy/onyx-web.Caddyfile \
   deploy/systemd/caddy.service.d/onyx-hardening.conf "$host:$remote/"
 [ "$payments" = off ] || scp -q .onyx-testnet/keys/operator.key "$host:$remote/operator.key"
@@ -299,6 +310,14 @@ ssh "$host" "set -euo pipefail
   sudo install -m 0644 onyx-node.service /etc/systemd/system/onyx-node.service
   sudo systemctl daemon-reload
   sudo systemctl stop onyx-node 2>/dev/null || true
+  # A new deployment (the gate's marker, step 0) needs a new indexer state: the node refuses a
+  # state written for another chain, settlement or deploy block and would restart for ever
+  # (THREATS OPS-REDEPLOY-2). The old state is kept beside it.
+  st=/var/lib/private/onyx/state/indexer.json
+  if [ -f new-deployment ] && sudo test -f \"\$st\"; then
+    sudo mv \"\$st\" \"\$st.old-\$(date -u +%Y%m%dT%H%M%SZ)\"
+    echo 'indexer state of the previous deployment kept as indexer.json.old-<time>'
+  fi
   sudo systemctl start onyx-node
   # The row store must end up owned by the node's service user (DynamicUser=). rsync as root with
   # -a would keep the uploading account as owner of every file it writes and of cas/ itself, so:
@@ -313,13 +332,16 @@ ssh "$host" "set -euo pipefail
   [ -z \"\$wrong\" ] || { echo \"the row store is not all owned by the node's user: \$wrong\" >&2; exit 1; }
   sudo systemctl enable onyx-node >/dev/null 2>&1
   # 3. Serving: the indexer admits the held shards once final and their rows hash to the root.
-  for i in \$(seq 120); do
+  # A fresh indexer state reads the new deployment's events from its deploy block first: minutes.
+  tries=120
+  [ ! -f new-deployment ] || tries=450
+  for i in \$(seq \$tries); do
     n=\$(curl -fsS -m 5 http://127.0.0.1:8080/v1/health 2>/dev/null \
       | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get(\"indexer\",{}).get(\"servable\",0))' 2>/dev/null || echo 0)
     [ \"\$n\" -ge 1 ] && break
     sleep 2
   done
-  [ \"\$n\" -ge 1 ] || { echo 'the node serves no shard after 240 s (journalctl -u onyx-node)' >&2; exit 1; }
+  [ \"\$n\" -ge 1 ] || { echo \"the node serves no shard after \$((tries * 2)) s (journalctl -u onyx-node)\" >&2; exit 1; }
   echo \"servable shards: \$n\"
   # 4. The connection cap on 443 (THREATS NS17-4, TLS-2): checked before it is loaded. Its 128 per
   # address is safe only in front of a node that keeps a share of its requests in flight per

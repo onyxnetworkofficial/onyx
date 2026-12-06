@@ -37,12 +37,12 @@ export async function daily(browser, base, root, expect) {
 	const tn = page.getByTestId('daily-testnet');
 	expect(await tn.isVisible(), 'B6 daily: the Base Sepolia rounds are named');
 	expect(
-		(await page.getByTestId('daily-testnet-registry').getAttribute('href')) === 'https://sepolia.basescan.org/address/0x497389e04f7d58e07a79ac8d395c3927aecbdf2b#events',
+		(await page.getByTestId('daily-testnet-registry').getAttribute('href')) === 'https://sepolia.basescan.org/address/0x2256cee1ca9f3d9673d7662e53c65d87b826387b#events',
 		'B6 daily: the registry links its events on Basescan'
 	);
 	for (const [id, metric, subject] of [
-		['usgs', 'usgs.earthquakes.m5_count', 'usgs.earthquakes.m5_world:2026-07-19'],
-		['ncei', 'noaa.ghcnd.usw00003017.tmax', 'noaa.ghcnd.usw00003017:2026-09-27']
+		['usgs', 'usgs.earthquakes.m5_count', 'usgs.earthquakes.m5_world:2026-08-24'],
+		['ncei', 'noaa.ghcnd.usw00003017.tmax', 'noaa.ghcnd.usw00003017:2026-11-02']
 	]) {
 		const href = await page.getByTestId(`daily-testnet-${id}`).getAttribute('href');
 		expect(href === `https://onyx.cryptagraph.com/v1/observations/${metric}?subject=${subject}`, `B6 daily: the ${id} round links its API answer`);

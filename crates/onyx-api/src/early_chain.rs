@@ -669,8 +669,15 @@ pub async fn next_day<R: JsonRpc + ?Sized>(
     }
     let rows = after.record.apply(c, from, to, &logs, &views)?;
     // EARLY-15: shards that ended without an event (Empty) leave the cache.
-    if let Some(s) = c.of(crate::early::Abi::SettlementV1) {
-        for (round, shard, rs) in after.record.unfinalized_shards() {
+    // Each settlement answers for its own shards.
+    for (abi_tag, _) in crate::early::L1_PAIRS {
+        let Some(s) = c.of(abi_tag) else { continue };
+        let open = if abi_tag == crate::early::Abi::SettlementV1 {
+            after.record.unfinalized_shards()
+        } else {
+            after.record.unfinalized_shards_at(&s.address)
+        };
+        for (round, shard, rs) in open {
             let data = abi::call(
                 "shardState(uint64,bytes32)",
                 &[abi::uint(u128::from(round)), abi::b32(&shard)],

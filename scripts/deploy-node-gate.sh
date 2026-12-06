@@ -24,6 +24,12 @@
 #    without the share (an older binary, or the share set to 0) that cap would let one address
 #    hold half the node. Without the line the gate says so in capitals and the deploy goes on
 #    with the firewall as it is.
+# 4. Whether this is a new deployment (THREATS OPS-REDEPLOY-2): the staged deployment.json names
+#    another chain, settlement or deploy block than the live /etc/onyx/deployment.json. Only then
+#    does the gate leave the file STAGE/new-deployment, and only with that file does deploy-api.sh
+#    move the node's indexer state aside (the node refuses a state written for another deployment
+#    and would restart for ever) and wait longer for the first shard (a fresh state reads the new
+#    deployment's events from its deploy block). A first deploy (no live file) is not one.
 #
 # Test hooks (the self-test only): ONYX_GATE_ROOT, a folder standing in for the server's root, and
 # ONYX_GATE_SUDO, the command put before what needs root (default sudo; empty in the self-test).
@@ -41,7 +47,7 @@ gate() {
     [ -s "$stage/$f" ] || die "the staging folder has no $f"
   done
   # Never a marker from anywhere else: only this run's check-config may leave it (step 3).
-  rm -f "$stage/node-shares-in-flight"
+  rm -f "$stage/node-shares-in-flight" "$stage/new-deployment"
   # 1. Limits per publisher.
   if [ -e "$stage/publishers.json" ]; then
     [ -s "$stage/publishers.json" ] || die "the staged publishers.json is empty: not a limits file. Nothing was changed"
@@ -99,6 +105,21 @@ PY
     echo "in-flight share: the new binary limits requests in flight per client"
   else
     echo "WARNING: THE NEW BINARY DOES NOT LIMIT REQUESTS IN FLIGHT PER CLIENT (no '<number> in flight (ONYX_MAX_INFLIGHT_PER_CLIENT)' line in its --check-config): the connection cap file will NOT be loaded by this deploy"
+  fi
+  # 4. A new deployment: the indexer state of the previous one cannot be read by the new node.
+  if "${sudo[@]}" test -s "$root/etc/onyx/deployment.json"; then
+    if ! "${sudo[@]}" cat "$root/etc/onyx/deployment.json" | python3 -I -c '
+import json, sys
+keys = ("chainId", "settlement", "deployBlock")
+live = json.load(sys.stdin)
+staged = json.load(open(sys.argv[1], encoding="utf-8"))
+def norm(v):
+    return v.lower() if isinstance(v, str) else v
+sys.exit(0 if [norm(live.get(k)) for k in keys] == [norm(staged.get(k)) for k in keys] else 1)
+' "$stage/deployment.json"; then
+      : >"$stage/new-deployment"
+      echo "new deployment: another chain, settlement or deploy block than the live one; the node's indexer state is moved aside and read again from the deploy block"
+    fi
   fi
 }
 
@@ -206,6 +227,29 @@ EOF
   check "a refused deploy leaves no marker" '[ "$rc" = 1 ] && [ ! -e "$mark" ]'
   rm "$t/refuse" "$t/share"
 
+  # 4. A new deployment: the marker deploy-api.sh reads to move the indexer state aside (THREATS OPS-REDEPLOY-2).
+  local nd=$t/plain/new-deployment
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "a first deploy (no live deployment.json) is no new deployment" '[ "$rc" = 0 ] && [ ! -e "$nd" ] && [[ $out != *"new deployment"* ]]'
+  echo '{"chainId":84532,"settlement":"0xE4be","deployBlock":10,"registry":"0x01"}' >"$t/root/etc/onyx/deployment.json"
+  echo '{"chainId":84532,"settlement":"0xe4BE","deployBlock":10,"registry":"0x02"}' >"$t/plain/deployment.json"
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "the same chain, settlement (any letter case) and deploy block is no new deployment, whatever else changed" '[ "$rc" = 0 ] && [ ! -e "$nd" ]'
+  echo '{"chainId":84532,"settlement":"0xf065","deployBlock":10}' >"$t/plain/deployment.json"
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "another settlement is a new deployment: the marker and its line" '[ "$rc" = 0 ] && [ -e "$nd" ] && [[ $out == *"new deployment: another chain, settlement or deploy block"* ]]'
+  echo '{"chainId":84532,"settlement":"0xe4be","deployBlock":11}' >"$t/plain/deployment.json"
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "another deploy block is a new deployment" '[ -e "$nd" ]'
+  echo '{"chainId":8453,"settlement":"0xe4be","deployBlock":10}' >"$t/plain/deployment.json"
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "another chain is a new deployment" '[ -e "$nd" ]'
+  : >"$t/refuse"
+  run "$t/plain" ONYX_API_LIMITS_OFF=1
+  check "a refused deploy leaves no new-deployment marker" '[ "$rc" = 1 ] && [ ! -e "$nd" ]'
+  rm "$t/refuse" "$t/root/etc/onyx/deployment.json"
+  echo '{}' >"$t/plain/deployment.json"
+
   rm "$t/plain/onyx-node"
   run "$t/plain" ONYX_API_LIMITS_OFF=1
   check "a staging folder without the binary is refused" '[ "$rc" = 1 ] && [[ $out == *"no onyx-node"* ]]'
@@ -228,6 +272,32 @@ EOF
   check "deploy-api.sh loads the connection cap only for a node that has the in-flight share, and says so when it does not (THREATS NL5-3)" '[[ $cap_if =~ ^[0-9]+$ ]] && [[ $cap_else =~ ^[0-9]+$ ]] && [[ $cap_load =~ ^\ [0-9]+$ ]] && [ "$cap_if" -lt "${cap_load# }" ] && [ "${cap_load# }" -lt "$cap_else" ] && [ "$(grep -c "install -m 0644 onyx-conn-cap.nft" "$d")" = 1 ]'
   check "the line the gate reads is the line the node prints" 'grep -q "{} in flight (ONYX_MAX_INFLIGHT_PER_CLIENT)" "$repo/crates/onyx-node/src/config.rs"'
   check "the unit still runs --check-config before the node, the call the gate makes" 'grep -qx "ExecStartPre=/usr/local/bin/onyx-node --check-config" "$repo/deploy/systemd/onyx-node.service"'
+
+  # deploy-api.sh and the marker of step 4: the old indexer state is moved aside only on a new
+  # deployment, after the node stops and before it starts again (THREATS OPS-REDEPLOY-2).
+  local nd_stop nd_mv nd_start
+  nd_stop=$(awk '/^[[:space:]]*sudo systemctl stop onyx-node / && !n {n = NR} END {print n}' "$d")
+  nd_mv=$(awk '/^[[:space:]]*if \[ -f new-deployment \] && sudo test -f / && !n {n = NR} END {print n}' "$d")
+  nd_start=$(awk '/^[[:space:]]*sudo systemctl start onyx-node$/ && !n {n = NR} END {print n}' "$d")
+  check "deploy-api.sh moves the indexer state aside only on the gate's marker, between the node's stop and start" '[[ $nd_stop =~ ^[0-9]+$ ]] && [[ $nd_mv =~ ^[0-9]+$ ]] && [[ $nd_start =~ ^[0-9]+$ ]] && [ "$nd_stop" -lt "$nd_mv" ] && [ "$nd_mv" -lt "$nd_start" ] && [ "$(grep -c "sudo mv " "$d")" = 1 ] && grep -q "\[ ! -f new-deployment \] || tries=" "$d"'
+  check "deploy-api.sh sends the binary as onyx-node, whatever its local name (THREATS OPS-REDEPLOY-2)" 'grep -qF "scp -q \"\$bin\" \"\$host:\$remote/onyx-node\"" "$d" && [ "$(grep -cF "scp -q \"\$bin\"" "$d")" = 1 ]'
+  # deploy-api.sh's own staging lines (its export checks up to 'remote=', the lines
+  # export-from-backup.sh runs too) on an export from a run with payments: with payments off the
+  # node would refuse the payment-only settings, so they are left out (THREATS OPS-REDEPLOY-2).
+  local first last ex=$t/export
+  first=$(grep -n '^for f in node.service.env ' "$d" | cut -d: -f1)
+  last=$(grep -n '^remote=' "$d" | cut -d: -f1)
+  mkdir -p "$ex/cas"
+  printf '%s\n' ONYX_ENV=testnet ONYX_RIGHTS=fallback ONYX_PAYMENTS=self-settle ONYX_REVENUE_FORWARDERS=on ONYX_PREPAID=/var/lib/onyx/state/prepaid.journal ONYX_KEEP=1 >"$ex/node.service.env"
+  echo '{}' >"$ex/deployment.json" && echo '{}' >"$ex/catalog.json"
+  printf '#!/bin/sh\n' >"$t/onyx-node-abc123" && chmod 755 "$t/onyx-node-abc123"
+  { echo 'set -euo pipefail'; echo 'export_dir=$1 bin=$2 host=none domain=onyx.example'
+    sed -n "${first},$((last - 1))p" "$d"; echo 'cp "$stage/node.env" "$3"'; } >"$t/staging.sh"
+  rc=0; out=$(cd "$repo" && env -u ONYX_API_PAYMENTS ONYX_API_MCP=0 ONYX_API_CONN_CAP=0 ONYX_API_BULK=0 bash "$t/staging.sh" "$ex" "$t/onyx-node-abc123" "$t/staged.env" 2>&1) || rc=$?
+  check "payments off: the export's payment-only settings are left out, and said so; the others stay" '[ "$rc" = 0 ] && ! grep -qE "^(ONYX_REVENUE_FORWARDERS|ONYX_PREPAID)=" "$t/staged.env" && grep -qx ONYX_KEEP=1 "$t/staged.env" && grep -qx ONYX_PAYMENTS=off "$t/staged.env" && [[ $out == *"payments off: 2 payment-only setting(s) of the export left out"* ]]'
+  rc=0; out=$(cd "$repo" && env ONYX_API_PAYMENTS=1 ONYX_API_MCP=0 ONYX_API_CONN_CAP=0 ONYX_API_BULK=0 bash "$t/staging.sh" "$ex" "$t/onyx-node-abc123" "$t/staged-paid.env" 2>&1) || rc=$?
+  check "payments on: the payment settings stay" '[ "$rc" = 0 ] && grep -qx ONYX_REVENUE_FORWARDERS=on "$t/staged-paid.env" && grep -qx ONYX_PAYMENTS=self-settle "$t/staged-paid.env" && [[ $out != *"left out"* ]]'
+  check "the settings left out are the ones the node refuses without payments" 'grep -q "ONYX_REVENUE_FORWARDERS=on needs ONYX_PAYMENTS" "$repo/crates/onyx-node/src/config.rs" && grep -q "ONYX_PREPAID" "$repo/crates/onyx-node/src/config.rs"'
 
   echo "deploy-node-gate self-test: $pass passed, $failed failed"
   [ "$failed" = 0 ]

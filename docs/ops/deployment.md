@@ -770,7 +770,12 @@ documented `docker run --restart unless-stopped` start it again.
   file from another deployment or a hand edit): stop the node, move
   `$ONYX_STATE_DIR/indexer.json` (or `ONYX_INDEX_STATE`) aside, start it. The scan reads again
   from `deployBlock` (about one `eth_getLogs` per 200 blocks) and serves the same shards once
-  their events are found again.
+  their events are found again. `scripts/deploy-api.sh` does this itself when the export names
+  another chain, settlement or deploy block than the live `/etc/onyx/deployment.json` (the gate's
+  `new-deployment` marker, THREATS OPS-REDEPLOY-2), keeps the old file as
+  `indexer.json.old-<time>` and waits up to 900 s for the first shard: on 2026-12-06 a fresh
+  state on Base Sepolia, 1.46 million blocks past its deploy block, served its shards after
+  about 5 min.
 
 ## Contracts on Base Sepolia
 
@@ -781,15 +786,18 @@ the addresses and code hashes in the manifest above.
 ### Deployed addresses (Base Sepolia)
 
 Each live run deploys a fresh set; `apps/web/static/run/base-sepolia-*.json` lists the runs the
-site shows. The latest (NS17, run-20261027T024839Z, 2026-10-27; REHEARSAL PASSED; the hosted API
-node at `https://onyx.cryptagraph.com/v1/` indexes this set, [site-hosting.md](site-hosting.md)):
+site shows. The latest (the batched redeploy, run-20261202T201603Z, 2026-12-02, deploy block
+66603198; 184 transactions, every step passed; docs/ops/demo-testnet.md; the hosted API node at
+`https://onyx.cryptagraph.com/v1/` indexes this set, [site-hosting.md](site-hosting.md)):
 
 | Contract | Address |
 |---|---|
-| OnyxSettlement (+ Ext) | `0xe4be87932d29ecb85c332ef7057e12a7a83aae8f` |
-| OnyxDisputes | `0x43dc8ca60fa7b4b99284d60aa909d6f54b552c5d` |
-| OnyxRevenue (x402 `payTo`) | `0xa32d520380362378d22a7a51993678c7fbbfe44d` |
-| OnyxRegistry | `0x497389e04f7d58e07a79ac8d395c3927aecbdf2b` |
+| OnyxSettlement (+ Ext) | `0xf06545dac2bed876b4d8571672cdff9a924d715a` |
+| OnyxDisputes | `0xd2fd6b9e83a2d6b0f0eb98bcbb2fbfaa4356fdf1` |
+| OnyxRevenue (x402 `payTo`) | `0x5405b3bcbf000330bb169b3a1003072ffafa33d1` |
+| OnyxRegistry | `0x2256cee1ca9f3d9673d7662e53c65d87b826387b` |
+| OnyxBeaconStore (drand beacon signatures the settlement draws from) | `0xa1f6d2442cefa7b5ee58b1a5f77a5175461fb746` |
+| OnyxRound (linked library) | `0xbc5ecec9d2d6dc0c3968826c6cf56f4918750627` |
 | USDC (Circle's Base Sepolia test token) | `0x036cbd53842c5426634e7929541ec2318f3dcf7e` |
 | Deployer (coordinator, OnyxRevenue owner and treasury) | `0x80c91f45b8353ff5c2b1e4c127a2a21746b37972` |
 | API operator (OnyxRevenue reporter, self-settles x402 payments) | `0xf1b27c3f48e9972eb8050e6dff8594e05e3e488c` |
@@ -800,11 +808,30 @@ node at `https://onyx.cryptagraph.com/v1/` indexes this set, [site-hosting.md](s
 | Record publisher `early-record` (the early-contributor record, ROADMAP S26, ADR-0065; origin onyx.cryptagraph.com/record, keys document at `/record/.well-known/onyx-source-keys.json`; key made 2026-11-15, one anchor a day; docs/ops/early-record.md) | `0x9c32d230b3f5f8abcaf7a2ca7eea077400f9eb70` |
 | Bulk publisher `onchain-archive` (on-chain metrics from its own nodes; origin onyx.cryptagraph.com/archive, keys document at `/archive/.well-known/onyx-source-keys.json`; registered 2026-10-30, block 52364676) | `0xedff5b3070a2ecc6fa06ea7781ec90f6318bee5c` |
 
+The deploy blocks of this set, read on the chain (code at the block, none one block before):
+`OnyxRound` `0xbc5ecec9d2d6dc0c3968826c6cf56f4918750627` in block 66603173,
+`OnyxDisputes` `0xd2fd6b9e83a2d6b0f0eb98bcbb2fbfaa4356fdf1` in block 66603186,
+`OnyxBeaconStore` `0xa1f6d2442cefa7b5ee58b1a5f77a5175461fb746` in block 66603196,
+`OnyxSettlement` `0xf06545dac2bed876b4d8571672cdff9a924d715a` in block 66603198,
+`OnyxRegistry` `0x2256cee1ca9f3d9673d7662e53c65d87b826387b` in block 66603333 and
+`OnyxRevenue` `0x5405b3bcbf000330bb169b3a1003072ffafa33d1` in block 66603463. The early record
+counts the settlement and the disputes contract from their blocks (contract list 3, from
+2026-12-06: [early-record.md](early-record.md#changing-the-contract-list)).
+
 The OnyxSignedBook was deployed in block 52118336. Every scan of its `KeyRegistered` events starts
 there: the block is pinned in `onyx_api::bulk_registry::KNOWN_BOOKS`, and `onyx-publish` and
 `book-reviewer` refuse another first block for this book (ADR-0066, review S3-R1 M4).
 
-Markets next to this registry (NORTH-STAR NS11, ADR-0042 amendment 2; `scripts/markets-sepolia.sh
+The set before it (NS17, run-20261027T024839Z, 2026-10-27:
+`OnyxSettlement` `0xe4be87932d29ecb85c332ef7057e12a7a83aae8f`,
+`OnyxDisputes` `0x43dc8ca60fa7b4b99284d60aa909d6f54b552c5d`,
+`OnyxRevenue` `0xa32d520380362378d22a7a51993678c7fbbfe44d`,
+`OnyxRegistry` `0x497389e04f7d58e07a79ac8d395c3927aecbdf2b`) stays on chain, and the early
+record still reads it.
+The markets below were deployed next to that registry and still read it: they move with the
+markets redeploy (the last paragraph of this list).
+
+Markets next to the 2026-10-27 registry (NORTH-STAR NS11, ADR-0042 amendment 2; `scripts/markets-sepolia.sh
 deploy`, 2026-10-27, block 51006420, 8 transactions, 0.000351 test ETH; the deployer mints tONYX,
 owns the futures and lists facts). The file `<export>/markets.json` names them and every market:
 
@@ -831,7 +858,7 @@ there (`ONYX_MARKETS_FILE=<export>/insurance.json scripts/markets-sepolia.sh mar
 | OnyxFutures (guarded: no insider bets, close by `closeBy`) | `0x07e89ae47579f9297c28ccab782acf9443354a65` |
 | OnyxParametric (test policies) | `0xfc585f41e5e615b774a24404fd5a857042f63639` |
 
-Correction markets next to this registry (contributor loop CL7, ADR-0057;
+Correction markets next to the 2026-10-27 registry (contributor loop CL7, ADR-0057;
 `scripts/corrections-sepolia.sh deploy --yes`, 2026-11-01, block 53265121, tx
 `0xbba7d74b39a312cd04318e7f26ec964c8b05c86df2d8de1f0fbf6dff94c214e6`, 2,650,074 gas, 0.0000133 test
 ETH; a dry run on the live chain's state first). The deployer owns it (it pairs metrics) and is its

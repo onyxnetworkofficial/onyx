@@ -54,14 +54,14 @@ else:
     print(f"   {name:46} {day}  not served: {(d.get("error") or {}).get("message", "?")}")
     sys.exit(1)' "$name" "$unit" "$subject" || missing=$((missing + 1))
 done <<'EOF'
-us.treasury.total_public_debt_outstanding|us.treasury.federal_debt:2026-10-27|U.S. total public debt|USD
-us.treasury.tga_closing_balance|us.treasury.operating_cash:2026-10-27|U.S. Treasury cash balance (TGA close)|USD million
-noaa.ghcnd.usw00094728.tmax|noaa.ghcnd.usw00094728:2026-09-27|New York Central Park, daily high|°C
-noaa.ghcnd.usw00094728.prcp|noaa.ghcnd.usw00094728:2026-09-27|New York Central Park, rain|mm
-noaa.ghcnd.usw00003017.tmax|noaa.ghcnd.usw00003017:2026-09-27|Denver, daily high|°C
-noaa.ghcnd.usw00003017.prcp|noaa.ghcnd.usw00003017:2026-09-27|Denver, rain|mm
-usgs.earthquakes.m5_count|usgs.earthquakes.m5_world:2026-07-19|Earthquakes M5+, whole world|earthquakes
-usgs.earthquakes.la300km_m2_5_count|usgs.earthquakes.la300km_m2_5:2026-07-20|Earthquakes M2.5+, 300 km of Los Angeles|earthquakes
+us.treasury.total_public_debt_outstanding|us.treasury.federal_debt:2026-12-01|U.S. total public debt|USD
+us.treasury.tga_closing_balance|us.treasury.operating_cash:2026-12-01|U.S. Treasury cash balance (TGA close)|USD million
+noaa.ghcnd.usw00094728.tmax|noaa.ghcnd.usw00094728:2026-11-03|New York Central Park, daily high|°C
+noaa.ghcnd.usw00094728.prcp|noaa.ghcnd.usw00094728:2026-11-03|New York Central Park, rain|mm
+noaa.ghcnd.usw00003017.tmax|noaa.ghcnd.usw00003017:2026-11-02|Denver, daily high|°C
+noaa.ghcnd.usw00003017.prcp|noaa.ghcnd.usw00003017:2026-11-02|Denver, rain|mm
+usgs.earthquakes.m5_count|usgs.earthquakes.m5_world:2026-08-24|Earthquakes M5+, whole world|earthquakes
+usgs.earthquakes.la300km_m2_5_count|usgs.earthquakes.la300km_m2_5:2026-08-24|Earthquakes M2.5+, 300 km of Los Angeles|earthquakes
 EOF
 
 [ "$missing" = 0 ] || { echo "   $missing series not served: fix before the demo" >&2; exit 1; }

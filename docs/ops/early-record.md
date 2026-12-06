@@ -14,7 +14,7 @@ the operator sets up once before the first run.
   read it in the process list, so the tool warns. The tool never prints the URL; errors show
   its scheme and host only.
 - `deploy/early-record/contracts.json` (the deployments; with the earlier lists it names beside
-  it, today `contracts-1.json`: "Changing the contract list" below) and
+  it, today `contracts-1.json` and `contracts-2.json`: "Changing the contract list" below) and
   `deploy/early-record/exclusions.json` (the reviewed list of the operator's own keys).
 - A state directory that only this tool writes. Keep it between runs.
 
@@ -107,8 +107,11 @@ more fields:
   file's bytes.
 
 The first list has neither field. Today: `contracts-1.json` is list 1 (every day up to
-2026-11-19; hash `0xa5b599c58c19f77f4629277c503570ec8b62dcbad303924065972d9c1fb4e976`), and
-`contracts.json` is list 2, from 2026-11-20: list 1 and `OnyxStorage` v4.
+2026-11-19; hash `0xa5b599c58c19f77f4629277c503570ec8b62dcbad303924065972d9c1fb4e976`),
+`contracts-2.json` is list 2 (2026-11-20 to 2026-12-05: list 1 and `OnyxStorage` v4; hash
+`0xa1bab7ff2fabbc433b048e359ba396d4583f30edd5c033e5523cf2cf162cb378`), and `contracts.json` is
+list 3, from 2026-12-06: list 2 and the contracts deployed on 2026-12-02 (docs/ops/deployment.md
+"Deployed addresses (Base Sepolia)").
 
 **What the tool does.**
 
@@ -138,13 +141,29 @@ The first list has neither field. Today: `contracts-1.json` is list 1 (every day
 one set of ids for each tag (deal and node ids, claim ids, market ids), so two contracts of one
 tag would mix their ids. A second deployment of a contract gets an ABI tag of its own, as
 `storage-v4` beside `storage-v3`: each storage contract numbers its deals from 0, and the record
-keeps the two apart by contract address.
+keeps the two apart by contract address. The same holds for `settlement-v2` and `disputes-v2`
+beside `settlement-v1` and `disputes-v1`.
 
 **`storage-v4` (`OnyxStorage`, `RULES_VERSION` 4).** The five counted events have the same
 signatures and topics as in `storage-v3`: `Activated`, `DealCreated`, `Answered`, `Slashed`,
 `MissReward`. The role getter is the same (`treasury()`). The new event
 `DealAnchor(uint64,bytes32,bool)` is not read: a deal's payer comes from `DealCreated`. The reader
 contract `OnyxStorageAnchor` has no events, no state and no roles, so it has no entry.
+
+**The 2026-12-02 set (list 3).** `settlement-v2` and `disputes-v2` count the same six and three
+events as `settlement-v1` and `disputes-v1`: the signatures in the sources did not change, and
+each topic is in the deployed code. The role getter is the same (`coordinator()`). The new
+settlement numbers its rounds from 1 again, and a shard id can come again. So the record keeps
+the new pair's shards and open cases under the settlement's address, in state fields left out
+while empty, and a disputes log names the shards of the settlement of its own pair. A list
+counts both contracts of a pair or neither. A row keeps its form: `subject` is `round:shard`, and
+the `contract` cell (the disputes contract that released the shard) tells the pairs apart. Each
+settlement answers `shardState` for its own shards. The other contracts of the set are not read
+for events: `revenue-v3` (`OnyxRevenueV3`) and `registry-v2` have the role getters of
+`revenue-v1` and `registry-v1`; `beacon-store-v1` (`OnyxBeaconStore`, no owner: anyone delivers a
+drand round) and `round-library-v1` (`OnyxRound`, a linked library) have none. The 2026-10-27
+set stays in the list with its tags and blocks. Its entries name no table row now, as the table
+holds the new set; the text below the table names it.
 
 **To add a contract later.**
 
@@ -154,34 +173,37 @@ contract `OnyxStorageAnchor` has no events, no state and no roles, so it has no 
    `cast keccak 0x$(xxd -p deploy/early-record/contracts-N.json | tr -d '\n')`.
 3. State the contract's deploy block with its address in the document the entry names. Run
    `cargo test -p onyx-api --lib early`.
-4. Install the tool and both files as in the roll-out below.
+4. Install the tool and the files as in the roll-out below.
 
-**Roll-out of list 2 (the daily run reads its own checkout and its own tools).**
+**Roll-out of a new list (the daily run reads its own checkout and its own tools).** List 2 was
+installed on 2026-11-19. These steps are for list 3.
 
 1. Build the tool from a commit with this section:
    `cargo build --release -p onyx-api --features http-client --example early-record`. Put
    `target/release/examples/early-record` into the folder `ONYX_EARLY_BIN` names. Do this first:
-   the old tool refuses the new file (`unknown field`), and the new tool gives the same bytes as
-   the old one with the old file.
+   the old tool refuses the new file (`unknown variant`: it does not know the new ABI tags), and
+   the new tool gives the same bytes as the old one with the old files.
 2. Check the list the job has used so far: `grep contracts_hash OUT/versions/<the last
-   day>/day.json` must show the hash of list 1 above. If it shows another hash, stop: the job's
-   list is not the repository's list 1. Put the job's file, byte for byte, in `contracts-1.json`
+   day>/day.json` must show the hash of list 2 above. If it shows another hash, stop: the job's
+   list is not the repository's list 2. Put the job's file, byte for byte, in `contracts-2.json`
    and its hash in `previous` first.
 3. While the unit is not running, update that checkout to the same commit. It then holds
-   `deploy/early-record/contracts.json` and `deploy/early-record/contracts-1.json`.
+   `deploy/early-record/contracts.json`, `contracts-1.json` and `contracts-2.json`.
 4. Check a published day with the new tool and the new files, from the state saved before it
    ("Check a day" above, with `--state-before`): it must say `verified`. This reads a node and
    writes nothing.
-5. Steps 1 to 3 must be done before the run that builds 2026-11-20 (it starts after 00:30 UTC on
-   2026-11-21). Doing them before 2026-11-19 is built is fine too: that day is built with list 1.
-6. If that run was missed, 2026-11-20 is built with list 1. Then set `from_day` in
-   `contracts.json` (and in the test `the_shipped_list_keeps_the_first_list_and_adds_storage_v4`)
+5. Steps 1 to 3 must be done before the run that builds 2026-12-06 (it starts after 00:30 UTC on
+   2026-12-07). Doing them earlier is fine: the days before 2026-12-06 are built with list 2.
+6. If that run was missed, 2026-12-06 is built with list 2. Then set `from_day` in
+   `contracts.json` (and in the test `the_shipped_list_3_keeps_list_2_and_adds_the_2026_12_02_set`)
    to the day after the last built day, commit, and install that. No published day changes, and
-   no work is lost: the first version of list 2 reads v4 from its deploy block whenever it starts.
+   no work is lost: the first version of list 3 reads the new settlement and disputes contract
+   from their deploy blocks whenever it starts. The node must still keep the state of those
+   blocks for the deploy-block check (step 3 of "What the tool does").
 
-With nothing installed the daily run goes on as before, with list 1: it builds and publishes
-each day without the v4 rows. Never go back to the old tool after a day was built with list 2:
-it cannot read that state.
+With nothing installed the daily run goes on as before, with list 2: it builds and publishes
+each day without the rows of the 2026-12-02 set. Never go back to the old tool after a day was
+built with list 3: it cannot read that state.
 
 ## The record's own publisher (once, before the first daily run)
 

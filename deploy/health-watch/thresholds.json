@@ -11,10 +11,10 @@
     "disk": false
   },
   "addresses": {
-    "_source": "docs/ops/deployment.md 'Deployed addresses (Base Sepolia)' (the NS17 run of 2026-10-27). Public addresses only, never a key; health-watch-tests.py checks they match that table. null skips the check, with a skip line.",
+    "_source": "docs/ops/deployment.md 'Deployed addresses (Base Sepolia)' (the batched redeploy of 2026-12-02). Public addresses only, never a key; health-watch-tests.py checks they match that table. null skips the check, with a skip line.",
     "deployer": "0x80c91f45b8353ff5c2b1e4c127a2a21746b37972",
     "operator": "0xf1b27c3f48e9972eb8050e6dff8594e05e3e488c",
-    "revenue": "0xa32d520380362378d22a7a51993678c7fbbfe44d",
+    "revenue": "0x5405b3bcbf000330bb169b3a1003072ffafa33d1",
     "usdc": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
     "publisher": "0xedff5b3070a2ecc6fa06ea7781ec90f6318bee5c"
   },

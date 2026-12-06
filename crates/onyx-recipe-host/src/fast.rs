@@ -49,7 +49,11 @@ pub struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         HostOptions {
-            parallel_compilation: true,
+            // Off: with it on, wasmtime compiles on rayon's global thread pool,
+            // and when the machine cannot start threads (a memory limit) rayon
+            // panics instead of returning an error, so the validator would crash
+            // instead of abstaining (THREATS DEP-11).
+            parallel_compilation: false,
             // Off: Cranelift's egraph (LICM/GVN) can make native frames far larger
             // than the wasm frame (THREATS R-HOST-STACK-2); off also compiles ~100x faster.
             optimize: false,
@@ -69,9 +73,9 @@ pub struct FastHost {
 }
 
 impl FastHost {
-    /// Build the engine (optimizer off: see `HostOptions`).
+    /// Build the engine (optimizer off, one compile thread: see `HostOptions`).
     pub fn new() -> Result<FastHost, HostError> {
-        Self::with_parallel_compilation(true)
+        Self::with_options(HostOptions::default())
     }
 
     /// Same, choosing whether Cranelift compiles functions in parallel (tests

@@ -19,6 +19,12 @@ online() { # url
 }
 
 if online https://github.com/RustSec/advisory-db; then
+  # Yanked versions are read from cargo's local copy of the crates.io index, which a --locked
+  # build never refreshes: on 2026-12-02 this check said ok for hours after CI had found
+  # pin-project-lite 0.2.17 yanked (THREATS DEP-9, DEP-10). A dry-run update refreshes that copy for
+  # every crate in the lock file and changes nothing.
+  cargo update --dry-run --quiet >/dev/null 2>&1 \
+    || { echo "deps: the crates.io index could not be refreshed, so yanked versions cannot be checked" >&2; exit 1; }
   cargo deny -L error --locked check advisories licenses bans sources
 else
   echo "deps: offline, RustSec advisories SKIPPED (licenses, bans, sources still checked)"
